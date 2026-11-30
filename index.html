@@ -3,21 +3,27 @@
   SALON BOOK: one file, hosted on GitHub Pages, data in Firebase.
 
   index.html          → public booking page (clients request a time, no account)
-  index.html#owner    → owner sign-in and the salon app
+  index.html#owner    → staff sign-in and the salon app
+
+  WHO CAN DO WHAT
+  - Main admin: the email in ADMIN_EMAIL (in the script) and adminEmail() (in the rules).
+  - Admins: settings, services, hours and the Team tab (add/remove people).
+  - Staff: schedule, clients and appointment requests.
+  - Clients: no account; they just request a time.
 
   SETUP
   1. Firebase console → create a project → Project settings → add a Web app.
-     Copy its config values into firebaseConfig in the <script> below.
-  2. Authentication → Sign-in method: turn on Anonymous (for clients) and
-     Google and/or Email/Password (for the owner).
+     Copy its config values into firebaseConfig in the script below.
+  2. Authentication → Sign-in method: turn on Anonymous (for clients),
+     Google and Email/Password (for the team).
   3. Firestore Database → Create database (production mode).
-  4. Push this file to GitHub, Settings → Pages → deploy from main / root.
+  4. Put your email in ADMIN_EMAIL below and in adminEmail() in the rules below,
+     both in lowercase.
+  5. Firestore → Rules: paste the rules below and Publish.
+  6. Push this file to GitHub, Settings → Pages → deploy from main / root.
      Firebase → Authentication → Settings → Authorized domains: add <username>.github.io
-  5. Open  https://<username>.github.io/<repo>/#owner  and sign in as the owner
-     (or "Create owner account"). The page shows the account's ID.
-     Put it in OWNER_UID below AND in the rules below, then push again.
-  6. Firestore → Rules: paste the rules below and Publish.
-  7. Back on #owner → Settings → Save settings. The booking page is now live.
+  7. Open https://<username>.github.io/<repo>/#owner and sign in with that email.
+     Settings → Save settings opens the booking page. Team → add other people.
 
   FIRESTORE RULES (paste into Firebase console → Firestore → Rules)
 
@@ -25,31 +31,52 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Replace with the owner's user ID (same value as OWNER_UID in firebase-config.js).
-    function isOwner() {
-      return request.auth != null && request.auth.uid == "YOUR_OWNER_UID";
+    // ===== The main admin's email, in lowercase (same as ADMIN_EMAIL in the script).
+    function adminEmail() { return "angarcia1001@gmail.com"; }
+
+    function verifiedEmail() {
+      return request.auth != null
+        && request.auth.token.get('email', null) != null
+        && request.auth.token.get('email_verified', false) == true;
+    }
+    function myEmail() { return request.auth.token.email.lower(); }
+    function staffPath() { return /databases/$(database)/documents/staff/$(myEmail()); }
+    function isMainAdmin() { return verifiedEmail() && myEmail() == adminEmail(); }
+    function isStaff() {
+      return isMainAdmin()
+        || (verifiedEmail() && exists(staffPath()) && get(staffPath()).data.active == true);
+    }
+    function isAdmin() {
+      return isMainAdmin()
+        || (isStaff() && get(staffPath()).data.role == 'admin');
     }
 
-    // Owner's private book: clients and appointments.
-    match /users/{uid}/records/{id} {
-      allow read, write: if isOwner() && request.auth.uid == uid;
+    // Team members, keyed by lowercase email. Admins manage; each person can read their own.
+    match /staff/{email} {
+      allow read: if isAdmin() || (verifiedEmail() && email == myEmail());
+      allow write: if isAdmin();
     }
 
-    // Salon info, services and opening hours shown on the booking page.
+    // The salon book: clients and appointments. Whole team.
+    match /records/{id} {
+      allow read, write: if isStaff();
+    }
+
+    // Salon info, services and hours for the booking page.
     match /public/{docId} {
       allow read: if true;
-      allow write: if isOwner();
+      allow write: if isAdmin();
     }
 
-    // Busy times per day (start/end minutes only, no client details).
+    // Taken time ranges per day (no names).
     match /busy/{date} {
       allow read: if true;
-      allow write: if isOwner();
+      allow write: if isStaff();
     }
 
     // Appointment requests from the booking page.
     match /requests/{id} {
-      allow read: if isOwner()
+      allow read: if isStaff()
         || (request.auth != null && resource.data.requesterUid == request.auth.uid);
 
       allow create: if request.auth != null
@@ -62,21 +89,20 @@ service cloud.firestore {
         && request.resource.data.email is string && request.resource.data.email.size() <= 120
         && request.resource.data.notes is string && request.resource.data.notes.size() <= 500
         && request.resource.data.serviceId is string && request.resource.data.serviceId.size() <= 40
-        && request.resource.data.service is string && request.resource.data.service.size() <= 80
+        && request.resource.data['service'] is string && request.resource.data['service'].size() <= 80
         && request.resource.data.duration is int && request.resource.data.duration > 0 && request.resource.data.duration <= 600
         && request.resource.data.price is number
         && request.resource.data.date is string && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
         && request.resource.data.start is string && request.resource.data.start.matches('^[0-9]{2}:[0-9]{2}$');
 
-      // The person who asked may withdraw a request that is still pending.
-      allow update: if isOwner()
+      allow update: if isStaff()
         || (request.auth != null
             && resource.data.requesterUid == request.auth.uid
             && resource.data.status == 'pending'
             && request.resource.data.status == 'withdrawn'
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
 
-      allow delete: if isOwner();
+      allow delete: if isAdmin();
     }
 
     match /{document=**} {
@@ -84,7 +110,6 @@ service cloud.firestore {
     }
   }
 }
-
 -->
 <html lang="en">
 <head>
@@ -294,7 +319,7 @@ footer.foot a{color:var(--muted)}
 
 <!-- ===== Booking page ===== -->
 <div id="bookApp" class="wrap bookwrap">
-  <a class="pill ownerlink" href="#owner" style="display:inline-grid;place-items:center;height:34px;text-decoration:none">Owner sign in</a>
+  <a class="pill ownerlink" href="#owner" style="display:inline-grid;place-items:center;height:34px;text-decoration:none">Staff sign in</a>
   <main id="bookMain"><p class="empty">Loading…</p></main>
 </div>
 
@@ -314,7 +339,8 @@ footer.foot a{color:var(--muted)}
       <a href="#owner-schedule" data-view="schedule">Schedule</a>
       <a href="#owner-requests" data-view="requests">Requests<span class="badge" id="reqBadge" hidden></span></a>
       <a href="#owner-clients" data-view="clients">Clients</a>
-      <a href="#owner-settings" data-view="settings">Settings</a>
+      <a href="#owner-settings" data-view="settings" data-admin hidden>Settings</a>
+      <a href="#owner-team" data-view="team" data-admin hidden>Team</a>
     </nav>
   </header>
   <main id="main"><p class="empty">Loading…</p></main>
@@ -346,8 +372,8 @@ setTimeout(function(){
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, onAuthStateChanged, signInAnonymously, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, setDoc, addDoc, updateDoc, deleteDoc, onSnapshot, query, where, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getAuth, onAuthStateChanged, signInAnonymously, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, sendEmailVerification, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, onSnapshot, query, where, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 window.__salonStarted = true;
 
 /* =====================================================================
@@ -362,9 +388,8 @@ const firebaseConfig = {
   messagingSenderId: "531538491488",
   appId: "1:531538491488:web:62e7a4f0982e69fad06b05"
 };
-
-// The owner's user ID. Sign in at #owner once and the page shows it.
-const OWNER_UID = "YOUR_OWNER_UID";
+// The main admin's email (lowercase). Must match adminEmail() in the Firestore rules.
+const ADMIN_EMAIL = "angarcia1001@gmail.com";
 /* ===================================================================== */
 
 const configured = firebaseConfig.apiKey && !String(firebaseConfig.apiKey).startsWith("YOUR_");
@@ -422,11 +447,12 @@ const Owner = (() => {
     clients:{}, appts:{}, requests:{},
     settings:{...DEFAULT_SETTINGS}, settingsSaved:false,
     date: todayISO(), view:"schedule", search:"", loaded:false,
-    user:undefined, notOwner:false
+    user:undefined, access:"checking", role:null, staff:{}
   };
 
   /* ---------- Firebase ---------- */
-  const ownerSet = OWNER_UID && !String(OWNER_UID).startsWith("YOUR_");
+  const adminSet = ADMIN_EMAIL && ADMIN_EMAIL.includes("@") && ADMIN_EMAIL !== "you@example.com";
+  const myEmail = () => ((state.user && state.user.email) || "").toLowerCase();
   let coll = null, unsubs = [];
   const setSync = t => { $("#sync").textContent = t; };
 
@@ -456,49 +482,83 @@ const Owner = (() => {
     for (const date of Object.keys(busyPublished)) if (!want[date]) deleteDoc(doc(fs,"busy",date)).catch(()=>{});
   }
 
+  function resetData(){
+    unsubs.forEach(u => u()); unsubs = [];
+    Object.assign(state, {clients:{}, appts:{}, requests:{}, staff:{}, loaded:false, role:null});
+    Object.assign(ready, {appts:false, reqs:false, busy:false}); busyPublished = {};
+    coll = null;
+  }
+
   function initStore(){
     if (!configured){ state.user = null; render(); return; }
     $("#signOut").onclick = () => signOut(auth);
     onAuthStateChanged(auth, user => {
-      unsubs.forEach(u => u()); unsubs = [];
-      Object.assign(state, {clients:{}, appts:{}, requests:{}, loaded:false, notOwner:false});
-      Object.assign(ready, {appts:false, reqs:false, busy:false}); busyPublished = {};
+      resetData();
       // A visitor from the booking page has an anonymous session; treat it as signed out here.
-      if (!user || user.isAnonymous){ state.user = null; coll = null; $("#signOut").hidden = true; setSync(""); render(); return; }
+      if (!user || user.isAnonymous){ state.user = null; $("#signOut").hidden = true; setSync(""); render(); return; }
       state.user = user; $("#signOut").hidden = false;
-      if (!ownerSet || user.uid !== OWNER_UID){ state.notOwner = true; coll = null; setSync(""); render(); return; }
-
-      setSync("Loading…"); render();
-      coll = collection(fs, "users", user.uid, "records");
-      unsubs.push(onSnapshot(coll, { includeMetadataChanges:true }, snap => {
-        setSync(snap.metadata.hasPendingWrites ? "Saving…" : snap.metadata.fromCache ? "Offline · changes will sync" : "Synced");
-        const clients = {}, appts = {};
-        for (const d of snap.docs){ const v = d.data(); if (v.kind==="client") clients[d.id]=v; else if (v.kind==="appt") appts[d.id]=v; }
-        state.clients = clients; state.appts = appts; state.loaded = true;
-        if (!snap.metadata.fromCache) ready.appts = true;
-        scheduleBusy(); render();
-      }, err => setSync(err.code==="permission-denied" ? "No access. Check Firestore rules." : "Sync stopped. Reload to reconnect.")));
-
-      unsubs.push(onSnapshot(doc(fs,"public","salon"), snap => {
-        state.settingsSaved = snap.exists();
-        state.settings = Object.assign({...DEFAULT_SETTINGS}, snap.exists() ? snap.data() : {});
-        state.settings.hours = Object.assign({}, DEFAULT_HOURS, state.settings.hours || {});
-        render();
-      }, ()=>{}));
-
-      unsubs.push(onSnapshot(query(collection(fs,"requests"), where("status","==","pending")), { includeMetadataChanges:true }, snap => {
-        const reqs = {}; for (const d of snap.docs) reqs[d.id] = d.data();
-        state.requests = reqs;
-        if (!snap.metadata.fromCache) ready.reqs = true;
-        scheduleBusy(); render();
-      }, ()=>{}));
-
-      unsubs.push(onSnapshot(collection(fs,"busy"), { includeMetadataChanges:true }, snap => {
-        const map = {}; for (const d of snap.docs) map[d.id] = blockKey(d.data().blocks);
-        busyPublished = map;
-        if (!snap.metadata.fromCache){ ready.busy = true; scheduleBusy(); }
-      }, ()=>{}));
+      checkAccess(user);
     });
+  }
+
+  async function checkAccess(user){
+    state.access = "checking"; setSync(""); render();
+    const email = (user.email || "").toLowerCase();
+    if (!email){ state.access = "denied"; render(); return; }
+    if (!user.emailVerified){ state.access = "unverified"; render(); return; }
+    let role = null;
+    if (adminSet && email === ADMIN_EMAIL.toLowerCase()) role = "admin";
+    else {
+      try {
+        const snap = await getDoc(doc(fs, "staff", email));
+        if (snap.exists() && snap.data().active !== false) role = snap.data().role === "admin" ? "admin" : "staff";
+      } catch (e) {}
+    }
+    if (auth.currentUser !== user) return; // signed out meanwhile
+    if (!role){ state.access = "denied"; render(); return; }
+    state.role = role; state.access = "ok";
+    startData();
+  }
+
+  function startData(){
+    setSync("Loading…"); render();
+    coll = collection(fs, "records");
+    unsubs.push(onSnapshot(coll, { includeMetadataChanges:true }, snap => {
+      setSync(snap.metadata.hasPendingWrites ? "Saving…" : snap.metadata.fromCache ? "Offline · changes will sync" : "Synced");
+      const clients = {}, appts = {};
+      for (const d of snap.docs){ const v = d.data(); if (v.kind==="client") clients[d.id]=v; else if (v.kind==="appt") appts[d.id]=v; }
+      state.clients = clients; state.appts = appts; state.loaded = true;
+      if (!snap.metadata.fromCache) ready.appts = true;
+      scheduleBusy(); render();
+    }, err => setSync(err.code==="permission-denied" ? "No access. Check Firestore rules." : "Sync stopped. Reload to reconnect.")));
+
+    unsubs.push(onSnapshot(doc(fs,"public","salon"), snap => {
+      state.settingsSaved = snap.exists();
+      state.settings = Object.assign({...DEFAULT_SETTINGS}, snap.exists() ? snap.data() : {});
+      state.settings.hours = Object.assign({}, DEFAULT_HOURS, state.settings.hours || {});
+      render();
+    }, ()=>{}));
+
+    unsubs.push(onSnapshot(query(collection(fs,"requests"), where("status","==","pending")), { includeMetadataChanges:true }, snap => {
+      const reqs = {}; for (const d of snap.docs) reqs[d.id] = d.data();
+      state.requests = reqs;
+      if (!snap.metadata.fromCache) ready.reqs = true;
+      scheduleBusy(); render();
+    }, ()=>{}));
+
+    unsubs.push(onSnapshot(collection(fs,"busy"), { includeMetadataChanges:true }, snap => {
+      const map = {}; for (const d of snap.docs) map[d.id] = blockKey(d.data().blocks);
+      busyPublished = map;
+      if (!snap.metadata.fromCache){ ready.busy = true; scheduleBusy(); }
+    }, ()=>{}));
+
+    if (state.role === "admin"){
+      unsubs.push(onSnapshot(collection(fs,"staff"), snap => {
+        const staff = {}; for (const d of snap.docs) staff[d.id] = d.data();
+        state.staff = staff;
+        if (state.view === "team") render();
+      }, ()=>{}));
+    }
   }
 
   /* ---------- sign-in screens ---------- */
@@ -523,20 +583,36 @@ const Owner = (() => {
       return;
     }
     if (state.user === undefined){ m.innerHTML = `<p class="empty">Checking sign-in…</p>`; return; }
-    if (state.notOwner){
+    if (state.user && state.access === "checking"){ m.innerHTML = `<p class="empty">Checking access…</p>`; return; }
+    if (state.user && state.access === "unverified"){
+      m.innerHTML = `<div class="card" style="margin:28px auto 0;max-width:480px">
+        <h2 style="font-family:var(--display);margin:0 0 8px">Confirm your email</h2>
+        <p>We sent a link to <b>${esc(state.user.email)}</b>. Open it, then come back and tap Continue.</p>
+        <p class="muted">Can’t find it? Check spam, or send it again.</p>
+        <div class="linkrow"><button type="button" class="btn" id="vDone">Continue</button>
+        <button type="button" class="btn ghost" id="vAgain">Send link again</button></div>
+        <div id="vErr" style="margin-top:12px"></div></div>`;
+      $("#vDone").onclick = async () => {
+        try { await state.user.reload(); await state.user.getIdToken(true); } catch {}
+        if (auth.currentUser && auth.currentUser.emailVerified) checkAccess(auth.currentUser);
+        else $("#vErr").innerHTML = `<div class="notice">Not confirmed yet. Open the link in the email first.</div>`;
+      };
+      $("#vAgain").onclick = () => sendEmailVerification(state.user).then(()=>toast("Link sent")).catch(()=>toast("Wait a minute, then try again."));
+      return;
+    }
+    if (state.user && state.access === "denied"){
       m.innerHTML = `<div class="card" style="margin:28px auto 0;max-width:520px">
-        <h2 style="font-family:var(--display);margin:0 0 8px">Not the owner account</h2>
-        <p>You’re signed in as ${esc(state.user.email || state.user.displayName || "this account")}, which isn’t set as the salon owner.</p>
-        ${ownerSet ? `<p class="muted">Sign out and use the owner’s account.</p>` :
-          `<p>If this is the owner’s account, copy this ID into <b>OWNER_UID</b> near the top of index.html and into your Firestore rules, then publish the rules:</p>
-           <p><code style="font-size:1rem;overflow-wrap:anywhere;background:var(--surface-2);padding:6px 10px;border-radius:8px;display:inline-block">${esc(state.user.uid)}</code></p>`}
+        <h2 style="font-family:var(--display);margin:0 0 8px">No access yet</h2>
+        <p>You’re signed in as <b>${esc(state.user.email || state.user.displayName || "this account")}</b>, which isn’t on the salon’s team.</p>
+        ${adminSet ? `<p class="muted">Ask the salon’s admin to add this email on the Team tab, then sign in again.</p>`
+          : `<p>If you’re setting this up, put your email in <b>ADMIN_EMAIL</b> near the top of the script in index.html and in <b>adminEmail()</b> in your Firestore rules (lowercase), publish the rules, and reload.</p>`}
       </div>`;
       return;
     }
     m.innerHTML = `
       <div class="card" style="margin:28px auto 0;max-width:420px">
-        <h2 style="font-family:var(--display);margin:0 0 6px;font-size:1.6rem">Owner sign in</h2>
-        <p class="muted" style="margin:0 0 18px">Clients book from the <a href="#">booking page</a> and don’t need an account.</p>
+        <h2 style="font-family:var(--display);margin:0 0 6px;font-size:1.6rem">Salon sign in</h2>
+        <p class="muted" style="margin:0 0 18px">For the salon team. Clients book from the <a href="#">booking page</a> and don’t need an account.</p>
         <button type="button" class="btn ghost" id="gIn" style="width:100%">Continue with Google</button>
         <p style="text-align:center" class="muted">or</p>
         <form id="eForm" novalidate>
@@ -545,7 +621,7 @@ const Owner = (() => {
           <div id="eErr"></div>
           <button type="submit" class="btn" style="width:100%">Sign in</button>
           <div class="actions" style="margin-top:12px">
-            ${ownerSet ? "" : `<button type="button" class="btn ghost small" id="eNew">Create owner account</button>`}
+            <button type="button" class="btn ghost small" id="eNew">First time? Create account</button>
             <button type="button" class="btn ghost small" id="eReset">Forgot password</button>
           </div>
         </form>
@@ -554,7 +630,7 @@ const Owner = (() => {
     const creds = () => [$("#eMail").value.trim(), $("#ePass").value];
     $("#gIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(e => err(authMessage(e.code)));
     $("#eForm").onsubmit = ev => { ev.preventDefault(); const [a,b] = creds(); if(!a||!b) return err("Enter your email and password."); signInWithEmailAndPassword(auth,a,b).catch(e=>err(authMessage(e.code))); };
-    const nb = $("#eNew"); if (nb) nb.onclick = () => { const [a,b] = creds(); if(!a||!b) return err("Enter an email and a password to create the account."); createUserWithEmailAndPassword(auth,a,b).catch(e=>err(authMessage(e.code))); };
+    const nb = $("#eNew"); if (nb) nb.onclick = () => { const [a,b] = creds(); if(!a||!b) return err("Enter an email and a password to create the account."); createUserWithEmailAndPassword(auth,a,b).then(c => sendEmailVerification(c.user)).catch(e=>err(authMessage(e.code))); };
     $("#eReset").onclick = () => { const [a] = creds(); if(!a) return err("Enter your email first."); sendPasswordResetEmail(auth,a).then(()=>toast("Reset email sent")).catch(e=>err(authMessage(e.code))); };
   }
 
@@ -583,24 +659,28 @@ const Owner = (() => {
   }
 
   /* ---------- routing & render ---------- */
-  const VIEWS = ["schedule","requests","clients","settings"];
-  function route(){ if (!isOwnerMode()) return; settingsDirty = false; const h = location.hash.replace(/^#owner-?/,""); state.view = VIEWS.includes(h) ? h : "schedule"; render(); }
+  const VIEWS = ["schedule","requests","clients","settings","team"];
+  const ADMIN_VIEWS = ["settings","team"];
+  function route(){ if (!isOwnerMode()) return; settingsDirty = false; const h = location.hash.replace(/^#owner-?/,""); state.view = VIEWS.includes(h) ? h : "schedule"; if (ADMIN_VIEWS.includes(state.view) && state.role && state.role !== "admin") state.view = "schedule"; render(); }
   window.addEventListener("hashchange", route);
 
   function render(){
-    const owner = state.user && !state.notOwner;
+    const owner = state.user && state.access === "ok";
+    if (owner && ADMIN_VIEWS.includes(state.view) && state.role !== "admin") state.view = "schedule";
+    document.querySelectorAll("nav.tabs [data-admin]").forEach(a => a.hidden = state.role !== "admin");
     document.querySelector("nav.tabs").hidden = !owner;
     if (!owner){ $("#fab").hidden = true; $("#salonName").textContent = "Salon Book"; renderAuth(); return; }
     $("#salonName").textContent = state.settings.salonName || "My Salon";
-    if (isOwnerMode()) document.title = (state.settings.salonName || "Salon") + " · Owner";
+    if (isOwnerMode()) document.title = (state.settings.salonName || "Salon") + " · Team";
     document.querySelectorAll("nav.tabs a").forEach(a => a.dataset.view === state.view ? a.setAttribute("aria-current","page") : a.removeAttribute("aria-current"));
     const n = Object.keys(state.requests).length, b = $("#reqBadge");
     b.hidden = !n; b.textContent = n;
     $("#fab").textContent = state.view === "clients" ? "New client" : "New appointment";
-    $("#fab").hidden = state.view === "settings" || state.view === "requests";
+    $("#fab").hidden = state.view === "settings" || state.view === "requests" || state.view === "team";
     if (state.view === "schedule") renderSchedule();
     else if (state.view === "requests") renderRequests();
     else if (state.view === "clients") renderClients();
+    else if (state.view === "team") renderTeam();
     else if (!settingsDirty) renderSettings();
   }
 
@@ -787,7 +867,7 @@ const Owner = (() => {
         <button type="button" class="btn ghost small" id="addSvc">Add service</button>
       </div>
       <div class="actions" style="margin-top:20px"><div class="r"><button type="button" class="btn" id="saveSet">Save settings</button></div></div>
-      <p class="muted">Signed in as ${esc(state.user.email || state.user.displayName || "owner")}. Your clients and appointments are private to this account. The booking page only sees your services, hours and which times are taken.</p>`;
+      <p class="muted">Signed in as ${esc(state.user.email || state.user.displayName)} (admin). Clients and appointments are shared with your team and nobody else. The booking page only sees your services, hours and which times are taken.</p>`;
     const list = $("#svcList");
     $("#main").addEventListener("input", () => { settingsDirty = true; });
     const bindDel = () => list.querySelectorAll("[data-del]").forEach(b => b.onclick = () => { b.closest(".svcrow").remove(); settingsDirty = true; });
@@ -810,11 +890,84 @@ const Owner = (() => {
         bookingOpen:$("#bOpen").checked, hours, windowDays:Math.min(180, Math.max(1, Number($("#bWin").value)||30)),
         interval:Number($("#bInt").value)||30, leadHours:Number($("#bLead").value)||0, note:$("#bNote").value.trim().slice(0,600)};
       settingsDirty = false;
-      setDoc(doc(fs,"public","salon"), data).catch(e => toast(e.code==="permission-denied" ? "Not allowed. Check OWNER_UID in your rules." : "Couldn’t save settings."));
+      setDoc(doc(fs,"public","salon"), data).catch(e => toast(e.code==="permission-denied" ? "Not allowed. Only admins can change settings." : "Couldn’t save settings."));
       state.settings = Object.assign({...DEFAULT_SETTINGS}, data);
       toast("Settings saved");
       renderSettings();
     };
+  }
+
+  /* ---------- team ---------- */
+  function inviteText(name, email){
+    const url = location.href.split("#")[0] + "#owner";
+    return `Hi ${name ? name.split(" ")[0] : "there"}, you’ve been added to ${state.settings.salonName}’s appointment book. Sign in at ${url} with ${email}: use “Continue with Google” if it’s a Gmail/Google account, otherwise tap “First time? Create account” with that same email.`;
+  }
+  async function copyText(t, done){
+    try { await navigator.clipboard.writeText(t); toast(done); } catch { prompt("Copy this message:", t); }
+  }
+  function renderTeam(){
+    const rows = Object.entries(state.staff).sort((a,b)=>(a[1].name||a[0]).localeCompare(b[1].name||b[0]));
+    const me = myEmail();
+    $("#main").innerHTML = `
+      <h3 class="section">Team</h3>
+      <div class="card" style="margin-bottom:14px">
+        <p style="margin:0"><b>Admins</b> can change settings, services and hours, and manage the team. <b>Staff</b> can use the schedule, clients and requests.</p>
+      </div>
+      <div class="list">
+        <div class="row" style="cursor:default">
+          <span class="avatar" aria-hidden="true">★</span>
+          <span class="main"><b>${esc(ADMIN_EMAIL)}</b><span class="meta">Main admin · set in index.html</span></span>
+          <span class="end"><span class="chip accepted">Admin</span></span>
+        </div>
+        ${rows.map(([email, p]) => `
+        <div class="row" style="cursor:default;flex-wrap:wrap">
+          <span class="avatar" aria-hidden="true">${esc(initials(p.name || email))}</span>
+          <span class="main"><b>${esc(p.name || email)}</b><span class="meta">${esc(email)}${email===me?" · you":""}</span></span>
+          <span class="end" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;justify-content:flex-end">
+            <select data-role="${esc(email)}" aria-label="Role for ${esc(email)}" style="width:auto;min-height:36px;padding:4px 8px">
+              <option value="staff" ${p.role!=="admin"?"selected":""}>Staff</option>
+              <option value="admin" ${p.role==="admin"?"selected":""}>Admin</option>
+            </select>
+            <button type="button" class="btn ghost small" data-invite="${esc(email)}">Copy invite</button>
+            <button type="button" class="btn danger small" data-remove="${esc(email)}">Remove</button>
+          </span>
+        </div>`).join("")}
+      </div>
+      <h3 class="section">Add someone</h3>
+      <form class="card" id="addStaff" novalidate>
+        <div class="grid2">
+          <div class="field"><label for="tName">Name</label><input id="tName" autocomplete="off"></div>
+          <div class="field"><label for="tEmail">Email they’ll sign in with</label><input id="tEmail" type="email" autocomplete="off"></div>
+        </div>
+        <div class="field"><label for="tRole">Role</label><select id="tRole"><option value="staff">Staff</option><option value="admin">Admin</option></select></div>
+        <div id="tErr"></div>
+        <button type="submit" class="btn">Add to team</button>
+        <p class="muted" style="margin-bottom:0">They sign in at the staff sign-in page with this exact email. Google accounts work straight away; other emails create a password and confirm their address first.</p>
+      </form>`;
+    $("#addStaff").onsubmit = ev => {
+      ev.preventDefault();
+      const name = $("#tName").value.trim(), email = $("#tEmail").value.trim().toLowerCase(), role = $("#tRole").value;
+      const err = t => { $("#tErr").innerHTML = t ? `<div class="notice">${esc(t)}</div>` : ""; };
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return err("Enter a valid email address.");
+      if (email === ADMIN_EMAIL.toLowerCase() || state.staff[email]) return err("That person is already on the team.");
+      setDoc(doc(fs,"staff",email), {name, role, active:true, addedBy:myEmail(), addedAt:new Date().toISOString()})
+        .catch(e => toast(e.code==="permission-denied" ? "Only admins can add people." : "Couldn’t add. Try again."));
+      state.staff[email] = {name, role, active:true};
+      renderTeam();
+      copyText(inviteText(name, email), "Added. Invite message copied, paste it into a text or email.");
+    };
+    document.querySelectorAll("[data-role]").forEach(sel => sel.onchange = () => {
+      const email = sel.dataset.role;
+      updateDoc(doc(fs,"staff",email), {role: sel.value}).then(()=>toast("Role updated")).catch(()=>toast("Couldn’t update. Try again."));
+    });
+    document.querySelectorAll("[data-invite]").forEach(b => b.onclick = () => {
+      const email = b.dataset.invite; copyText(inviteText(state.staff[email]?.name, email), "Invite message copied");
+    });
+    document.querySelectorAll("[data-remove]").forEach(b => b.onclick = () => {
+      const email = b.dataset.remove;
+      if (!confirm(`Remove ${email} from the team? They’ll lose access right away.${email===me?" That includes you.":""}`)) return;
+      deleteDoc(doc(fs,"staff",email)).then(()=>toast("Removed")).catch(()=>toast("Couldn’t remove. Try again."));
+    });
   }
 
   /* ---------- appointment dialog ---------- */
