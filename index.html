@@ -738,6 +738,7 @@ const Owner = (() => {
         </div>
       </div>
       <div class="week">${week}</div>
+      <div style="display:flex;justify-content:flex-end;margin:-12px 0 12px"><button type="button" class="btn ghost small" id="exportCal">Export upcoming to calendar</button></div>
       <div class="summary">
         <span><b>${active.length}</b> appointment${active.length===1?"":"s"}</span>
         <span><b>${esc(money(booked))}</b> booked</span>
@@ -751,6 +752,7 @@ const Owner = (() => {
     $("#prev").onclick = () => { state.date = addDays(d,-1); render(); };
     $("#next").onclick = () => { state.date = addDays(d,1); render(); };
     $("#today").onclick = () => { state.date = today; render(); };
+    $("#exportCal").onclick = exportUpcoming;
     document.querySelectorAll(".week button").forEach(b => b.onclick = () => { state.date = b.dataset.day; render(); });
     document.querySelectorAll(".slot").forEach(s => s.onclick = () => openAppt(null, {date:d, start:s.dataset.slot}));
     document.querySelectorAll(".appt").forEach(b => b.onclick = () => openAppt(b.dataset.appt));
@@ -1003,6 +1005,7 @@ const Owner = (() => {
       <div class="actions">
         ${id ? `<button type="button" class="btn danger" id="aDel">Delete</button>` : ""}
         ${id && a.clientId ? `<button type="button" class="btn ghost" id="aRemind">Copy reminder</button>` : ""}
+        ${id ? `<button type="button" class="btn ghost" id="aCal">Add to calendar</button>` : ""}
         <div class="r"><button type="button" class="btn ghost" id="aCancel">Close</button><button type="submit" class="btn">${id ? "Save changes" : reqId ? "Accept & book" : "Book appointment"}</button></div>
       </div>`;
     const dlg = $("#apptDlg");
@@ -1027,6 +1030,7 @@ const Owner = (() => {
     if (id){
       $("#aDel").onclick = () => { if (confirm("Delete this appointment? This can’t be undone.")){ remove(id); dlg.close(); toast("Appointment deleted"); } };
       const rb = $("#aRemind"); if (rb) rb.onclick = () => copyReminder(a);
+      $("#aCal").onclick = () => addToCalendar(id);
     }
     f.onsubmit = ev => {
       ev.preventDefault();
@@ -1057,6 +1061,61 @@ const Owner = (() => {
     };
     dlg.showModal();
     if (!id && !reqId) setTimeout(()=>$("#aClient").focus(), 30);
+  }
+
+  /* ---------- calendar export (.ics) ---------- */
+  const icsText = t => String(t||"").replace(/\\/g,"\\\\").replace(/;/g,"\\;").replace(/,/g,"\\,").replace(/\r?\n/g,"\\n");
+  const icsUTC = d => d.toISOString().replace(/[-:]/g,"").replace(/\.\d{3}/,"");
+  function icsFold(line){
+    // Calendar files want lines of 75 characters or fewer; longer ones continue on the next line after a space.
+    const out = []; let rest = line;
+    while (rest.length > 73){ out.push(rest.slice(0,73)); rest = " " + rest.slice(73); }
+    out.push(rest); return out.join("\r\n");
+  }
+  function icsEvent(id, a){
+    const [y,mo,d] = a.date.split("-").map(Number), m = toMin(a.start);
+    const start = new Date(y, mo-1, d, Math.floor(m/60), m%60);
+    const end = new Date(start.getTime() + Number(a.duration||30)*60000);
+    const c = state.clients[a.clientId] || {};
+    const desc = [a.service + (a.price ? " · " + money(a.price) : ""), c.phone ? "Phone: " + c.phone : "", c.email ? "Email: " + c.email : "", a.notes || "", c.notes ? "Client notes: " + c.notes : ""].filter(Boolean).join("\n");
+    return [
+      "BEGIN:VEVENT",
+      "UID:" + id + "@salon-book",
+      "DTSTAMP:" + icsUTC(new Date()),
+      "SEQUENCE:" + Math.floor(Date.now()/1000),
+      "DTSTART:" + icsUTC(start),
+      "DTEND:" + icsUTC(end),
+      "SUMMARY:" + icsText(clientName(a.clientId) + " – " + a.service),
+      "DESCRIPTION:" + icsText(desc),
+      "LOCATION:" + icsText(state.settings.salonName),
+      "STATUS:" + (a.status === "cancelled" ? "CANCELLED" : "CONFIRMED"),
+      "END:VEVENT"
+    ].map(icsFold).join("\r\n");
+  }
+  function downloadIcs(filename, events){
+    const body = ["BEGIN:VCALENDAR","VERSION:2.0","PRODID:-//Salon Book//EN","CALSCALE:GREGORIAN","METHOD:PUBLISH",
+      icsFold("X-WR-CALNAME:" + icsText(state.settings.salonName + " appointments")), ...events, "END:VCALENDAR"].join("\r\n") + "\r\n";
+    const blob = new Blob([body], {type:"text/calendar;charset=utf-8"});
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url; link.download = filename;
+    document.body.appendChild(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+  function addToCalendar(id){
+    const a = state.appts[id]; if (!a) return;
+    const safe = (clientName(a.clientId) + "-" + a.date).replace(/[^\w-]+/g,"-");
+    downloadIcs(safe + ".ics", [icsEvent(id, a)]);
+    toast("Calendar file downloaded. Open it to add the appointment.");
+  }
+  function exportUpcoming(){
+    const today = todayISO();
+    const list = Object.entries(state.appts).filter(([,a]) => a.date >= today && a.status !== "noshow")
+      .sort((x,y)=>(x[1].date+x[1].start).localeCompare(y[1].date+y[1].start));
+    if (!list.some(([,a]) => a.status !== "cancelled")){ toast("No upcoming appointments to export."); return; }
+    downloadIcs("salon-appointments-" + today + ".ics", list.map(([id,a]) => icsEvent(id, a)));
+    const n = list.filter(([,a]) => a.status !== "cancelled").length;
+    toast(`Exported ${n} appointment${n===1?"":"s"}. Open the file to add them.`);
   }
 
   async function copyReminder(a){
