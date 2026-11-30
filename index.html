@@ -1,10 +1,96 @@
 <!DOCTYPE html>
+<!--
+  SALON BOOK: one file, hosted on GitHub Pages, data in Firebase.
+
+  index.html          → public booking page (clients request a time, no account)
+  index.html#owner    → owner sign-in and the salon app
+
+  SETUP
+  1. Firebase console → create a project → Project settings → add a Web app.
+     Copy its config values into firebaseConfig in the <script> below.
+  2. Authentication → Sign-in method: turn on Anonymous (for clients) and
+     Google and/or Email/Password (for the owner).
+  3. Firestore Database → Create database (production mode).
+  4. Push this file to GitHub, Settings → Pages → deploy from main / root.
+     Firebase → Authentication → Settings → Authorized domains: add <username>.github.io
+  5. Open  https://<username>.github.io/<repo>/#owner  and sign in as the owner
+     (or "Create owner account"). The page shows the account's ID.
+     Put it in OWNER_UID below AND in the rules below, then push again.
+  6. Firestore → Rules: paste the rules below and Publish.
+  7. Back on #owner → Settings → Save settings. The booking page is now live.
+
+  FIRESTORE RULES (paste into Firebase console → Firestore → Rules)
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Replace with the owner's user ID (same value as OWNER_UID in firebase-config.js).
+    function isOwner() {
+      return request.auth != null && request.auth.uid == "YOUR_OWNER_UID";
+    }
+
+    // Owner's private book: clients and appointments.
+    match /users/{uid}/records/{id} {
+      allow read, write: if isOwner() && request.auth.uid == uid;
+    }
+
+    // Salon info, services and opening hours shown on the booking page.
+    match /public/{docId} {
+      allow read: if true;
+      allow write: if isOwner();
+    }
+
+    // Busy times per day (start/end minutes only, no client details).
+    match /busy/{date} {
+      allow read: if true;
+      allow write: if isOwner();
+    }
+
+    // Appointment requests from the booking page.
+    match /requests/{id} {
+      allow read: if isOwner()
+        || (request.auth != null && resource.data.requesterUid == request.auth.uid);
+
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['requesterUid','name','phone','email','serviceId','service','duration','price','date','start','notes','status','created'])
+        && request.resource.data.requesterUid == request.auth.uid
+        && request.resource.data.status == 'pending'
+        && request.resource.data.created == request.time
+        && request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 80
+        && request.resource.data.phone is string && request.resource.data.phone.size() <= 30
+        && request.resource.data.email is string && request.resource.data.email.size() <= 120
+        && request.resource.data.notes is string && request.resource.data.notes.size() <= 500
+        && request.resource.data.serviceId is string && request.resource.data.serviceId.size() <= 40
+        && request.resource.data.service is string && request.resource.data.service.size() <= 80
+        && request.resource.data.duration is int && request.resource.data.duration > 0 && request.resource.data.duration <= 600
+        && request.resource.data.price is number
+        && request.resource.data.date is string && request.resource.data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && request.resource.data.start is string && request.resource.data.start.matches('^[0-9]{2}:[0-9]{2}$');
+
+      // The person who asked may withdraw a request that is still pending.
+      allow update: if isOwner()
+        || (request.auth != null
+            && resource.data.requesterUid == request.auth.uid
+            && resource.data.status == 'pending'
+            && request.resource.data.status == 'withdrawn'
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
+
+      allow delete: if isOwner();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
+-->
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Salon Book</title>
-<meta name="robots" content="noindex">
+<title>Book an appointment</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700&family=Atkinson+Hyperlegible:wght@400;700&display=swap" rel="stylesheet">
@@ -153,556 +239,997 @@ dialog::backdrop{background:rgba(20,26,28,.45)}
   .dayhead{align-items:flex-start;flex-direction:column}
 }
 @media (prefers-reduced-motion: reduce){*{transition:none!important}}
+
+/* ---------- shared additions ---------- */
+nav.tabs{overflow-x:auto;scrollbar-width:none}
+nav.tabs a{white-space:nowrap}
+.badge{display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:var(--now);color:#fff;font-size:.75rem;margin-left:6px;vertical-align:1px}
+.req{margin-bottom:12px}
+.req h4{font-family:var(--display);font-size:1.15rem;margin:0 0 2px}
+.req .when{font-weight:700}
+.chip{display:inline-block;border-radius:999px;padding:2px 10px;font-size:.82rem;font-weight:700;background:var(--accent-soft);color:var(--accent)}
+.chip.accepted{background:var(--done-soft);color:var(--done)}
+.chip.declined{background:var(--warn-soft);color:var(--warn)}
+.chip.withdrawn{background:var(--off-soft);color:var(--muted)}
+.hoursrow{display:grid;grid-template-columns:110px 1fr 1fr;gap:10px;align-items:center;margin-bottom:8px}
+.hoursrow .day{display:flex;gap:8px;align-items:center;font-weight:700}
+.hoursrow .day input{width:20px;min-height:20px;height:20px;accent-color:var(--accent)}
+.switch{display:flex;gap:10px;align-items:center;font-weight:700}
+.switch input{width:22px;height:22px;min-height:22px;accent-color:var(--accent)}
+.muted{color:var(--muted)}
+
+/* ---------- booking page ---------- */
+.hero{padding:34px 0 10px}
+.hero h1{font-family:var(--display);font-weight:700;font-size:clamp(2.4rem,9vw,4rem);letter-spacing:-.035em;line-height:.95;margin:0}
+.hero p{color:var(--muted);margin:12px 0 0;max-width:52ch}
+.step{margin-top:30px}
+.step h2{font-family:var(--display);font-weight:700;font-size:1.3rem;margin:0 0 12px;display:flex;gap:10px;align-items:baseline}
+.step h2 .num{color:var(--accent)}
+.svcs{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px}
+.svc{border:1px solid var(--line);background:var(--surface);border-radius:14px;padding:14px 16px;text-align:left;cursor:pointer;display:flex;flex-direction:column;gap:2px}
+.svc b{font-size:1.02rem}
+.svc span{color:var(--muted);font-size:.9rem}
+.svc[aria-pressed="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 2px var(--accent)}
+.dates{display:flex;gap:8px;overflow-x:auto;padding-bottom:6px;scroll-snap-type:x mandatory}
+.dates button{flex:0 0 74px;scroll-snap-align:start;border:1px solid var(--line);background:var(--surface);border-radius:12px;padding:8px 0 10px;cursor:pointer;display:flex;flex-direction:column;align-items:center}
+.dates .wd{font-size:.78rem;color:var(--muted)}
+.dates .dn{font-family:var(--display);font-weight:700;font-size:1.35rem;line-height:1.1}
+.dates .mo{font-size:.78rem;color:var(--muted)}
+.dates button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.dates button[aria-pressed="true"] span{color:inherit}
+.slots{display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:8px}
+.slots button{height:46px;border:1px solid var(--line);background:var(--surface);border-radius:10px;cursor:pointer;font-weight:700}
+.slots button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
+.done-card{text-align:left}
+.done-card h2{font-family:var(--display);font-size:1.8rem;margin:0 0 6px;letter-spacing:-.02em}
+footer.foot{margin-top:60px;font-size:.88rem;color:var(--muted)}
+footer.foot a{color:var(--muted)}
+
+.ownerlink{position:absolute;top:calc(14px + env(safe-area-inset-top,0px));right:18px;font-size:.88rem}
+.bookwrap{position:relative}
 </style>
 </head>
 <body>
+<div id="loadError" class="wrap" hidden></div>
+
+<!-- ===== Booking page ===== -->
+<div id="bookApp" class="wrap bookwrap">
+  <a class="pill ownerlink" href="#owner" style="display:inline-grid;place-items:center;height:34px;text-decoration:none">Owner sign in</a>
+  <main id="bookMain"><p class="empty">Loading…</p></main>
+</div>
+
+<!-- ===== Owner app ===== -->
+<div id="ownerApp" hidden>
 <div class="wrap">
   <header class="top">
     <div class="brand">
-      <h1 id="salonName">My Salon</h1>
-      <span style="display:flex;align-items:center;gap:10px"><span class="sync" id="sync" aria-live="polite"></span><button type="button" class="pill" id="signOut" hidden style="height:34px">Sign out</button></span>
+      <h1 id="salonName">Salon Book</h1>
+      <span style="display:flex;align-items:center;gap:10px">
+        <span class="sync" id="sync" aria-live="polite"></span>
+        <a class="muted" href="#" style="font-size:.88rem">Booking page</a>
+        <button type="button" class="pill" id="signOut" hidden style="height:34px">Sign out</button>
+      </span>
     </div>
-    <nav class="tabs" aria-label="Sections">
-      <a href="#schedule" data-view="schedule">Schedule</a>
-      <a href="#clients" data-view="clients">Clients</a>
-      <a href="#services" data-view="services">Services</a>
+    <nav class="tabs" aria-label="Sections" hidden>
+      <a href="#owner-schedule" data-view="schedule">Schedule</a>
+      <a href="#owner-requests" data-view="requests">Requests<span class="badge" id="reqBadge" hidden></span></a>
+      <a href="#owner-clients" data-view="clients">Clients</a>
+      <a href="#owner-settings" data-view="settings">Settings</a>
     </nav>
   </header>
-  <main id="main"></main>
+  <main id="main"><p class="empty">Loading…</p></main>
 </div>
-<button class="fab" id="fab" type="button">New appointment</button>
 
 <dialog id="apptDlg"><form class="dlg" id="apptForm" novalidate></form></dialog>
 <dialog id="clientDlg"><form class="dlg" id="clientForm" novalidate></form></dialog>
 <dialog id="detailDlg"><div class="dlg" id="detail"></div></dialog>
+<button class="fab" id="fab" type="button" hidden>New appointment</button>
+</div>
+
 <div class="toast" id="toast" role="status"></div>
+
+<script>
+// Shows a clear message if the app code fails to load, instead of a blank page.
+setTimeout(function(){
+  if (window.__salonStarted) return;
+  var box = document.getElementById("loadError");
+  document.getElementById("bookApp").hidden = true;
+  document.getElementById("ownerApp").hidden = true;
+  box.hidden = false;
+  box.innerHTML = '<div class="card" style="margin-top:28px"><h2 style="font-family:var(--display);margin-top:0">The app didn\u2019t load</h2>' +
+    (location.protocol === "file:"
+      ? '<p>This page was opened straight from a file, and browsers block the app\u2019s code that way. Open it through GitHub Pages, or run <code>python3 -m http.server 8000</code> in the folder and go to <code>http://localhost:8000</code>.</p>'
+      : '<p>The most common cause is a typo in the Firebase settings near the top of the script in index.html. Paste only the values (apiKey, authDomain, projectId and so on) between the braces; don\u2019t paste the <code>import</code> or <code>initializeApp</code> lines from Firebase\u2019s snippet.</p><p class="muted">The browser console (F12 or right-click \u2192 Inspect \u2192 Console) shows the exact error.</p>') +
+    '</div>';
+}, 5000);
+</script>
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, setDoc, deleteDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { firebaseConfig } from "./firebase-config.js";
-(function(){
-"use strict";
+import { getAuth, onAuthStateChanged, signInAnonymously, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, signOut } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, collection, doc, setDoc, addDoc, updateDoc, deleteDoc, onSnapshot, query, where, serverTimestamp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+window.__salonStarted = true;
 
-/* ---------- helpers ---------- */
-const $ = s => document.querySelector(s);
-const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const pad = n => String(n).padStart(2,"0");
-const iso = d => d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
-const parse = s => { const [y,m,d] = s.split("-").map(Number); return new Date(y,m-1,d); };
-const addDays = (s,n) => { const d = parse(s); d.setDate(d.getDate()+n); return iso(d); };
-const todayISO = () => iso(new Date());
-const toMin = t => { const [h,m] = (t||"0:0").split(":").map(Number); return h*60+(m||0); };
-const fmtTime = t => { const m = toMin(t); let h = Math.floor(m/60), mm = m%60; const ap = h>=12?"PM":"AM"; h = h%12||12; return h+":"+pad(mm)+" "+ap; };
-const endTime = (t,dur) => { const m = toMin(t)+Number(dur||0); return pad(Math.floor(m/60)%24)+":"+pad(m%60); };
-const money = n => { const v = Number(n)||0; return "$"+(Math.round(v)===v ? v.toFixed(0) : v.toFixed(2)); };
-const uid = p => p+"_"+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
-const initials = n => (n||"?").trim().split(/\s+/).slice(0,2).map(w=>w[0]).join("").toUpperCase();
-const longDate = s => parse(s).toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"});
-const shortDate = s => parse(s).toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric",year: parse(s).getFullYear()!==new Date().getFullYear()?"numeric":undefined});
-const telHref = p => (p||"").replace(/[^\d+]/g,"");
-
-const DEFAULT_SERVICES = [
-  {id:"s1",name:"Women’s cut",duration:60,price:65},
-  {id:"s2",name:"Men’s cut",duration:30,price:35},
-  {id:"s3",name:"Blow-dry & style",duration:45,price:45},
-  {id:"s4",name:"Root color",duration:90,price:95},
-  {id:"s5",name:"Full highlights",duration:150,price:180},
-  {id:"s6",name:"Treatment",duration:30,price:30}
-];
-const STATUSES = [["booked","Booked"],["done","Done"],["noshow","No-show"],["cancelled","Cancelled"]];
-
-/* ---------- state ---------- */
-const state = {
-  clients:{}, appts:{},
-  settings:{salonName:"My Salon", services:DEFAULT_SERVICES, dayStart:8, dayEnd:20},
-  date: todayISO(), view:"schedule", search:"", loaded:false
+/* =====================================================================
+   YOUR SETTINGS: paste from Firebase console → Project settings → Web app.
+   These are safe to publish; the Firestore rules protect the data.
+   ===================================================================== */
+const firebaseConfig = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT",
+  storageBucket: "YOUR_PROJECT.appspot.com",
+  messagingSenderId: "YOUR_SENDER_ID",
+  appId: "YOUR_APP_ID"
 };
+// The owner's user ID. Sign in at #owner once and the page shows it.
+const OWNER_UID = "YOUR_OWNER_UID";
+/* ===================================================================== */
 
-/* ---------- Firebase: auth + Firestore ---------- */
-const configured = firebaseConfig && firebaseConfig.apiKey && !String(firebaseConfig.apiKey).startsWith("YOUR_");
-let auth = null, fs = null, coll = null, unsub = null;
-state.user = undefined; // undefined = checking, null = signed out
-const setSync = t => { $("#sync").textContent = t; };
-
-function applyDocs(list){
-  const clients = {}, appts = {};
-  let settings = null;
-  for (const {id, data} of list){
-    if (!data) continue;
-    if (data.kind === "client") clients[id] = data;
-    else if (data.kind === "appt") appts[id] = data;
-    else if (data.kind === "settings") settings = data;
-  }
-  state.clients = clients; state.appts = appts;
-  state.settings = Object.assign({salonName:"My Salon",services:DEFAULT_SERVICES,dayStart:8,dayEnd:20}, settings || {});
-  state.loaded = true;
-  render();
-}
-
-// Writes go to the local cache first and sync in the background,
-// so we don't wait on the server (that would stall while offline).
-function save(id, data){
-  if (!coll) return;
-  setDoc(doc(coll, id), data).catch(e => toast(e.code === "permission-denied" ? "Not allowed to save. Check your Firestore rules." : "Couldn’t save. Try again."));
-}
-function remove(id){
-  if (!coll) return;
-  deleteDoc(doc(coll, id)).catch(() => toast("Couldn’t delete. Try again."));
-}
-
-function initStore(){
-  if (!configured){ state.user = null; setSync("Not set up"); render(); return; }
+const configured = firebaseConfig.apiKey && !String(firebaseConfig.apiKey).startsWith("YOUR_");
+const isOwnerMode = () => location.hash.startsWith("#owner");
+let auth = null, fs = null;
+if (configured){
   const app = initializeApp(firebaseConfig);
   auth = getAuth(app);
   fs = initializeFirestore(app, { localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() }) });
-  onAuthStateChanged(auth, user => {
-    if (unsub){ unsub(); unsub = null; }
-    state.user = user || null;
-    state.clients = {}; state.appts = {}; state.loaded = false;
-    $("#signOut").hidden = !user;
-    if (!user){ coll = null; setSync(""); render(); return; }
-    setSync("Loading…");
-    render();
-    coll = collection(fs, "users", user.uid, "records");
-    unsub = onSnapshot(coll, { includeMetadataChanges: true }, snap => {
-      setSync(snap.metadata.hasPendingWrites ? "Saving…" : snap.metadata.fromCache ? "Offline · changes will sync" : "Synced");
-      applyDocs(snap.docs.map(d => ({ id: d.id, data: d.data() })));
-    }, err => {
-      setSync(err.code === "permission-denied" ? "No access. Check Firestore rules." : "Sync stopped. Reload to reconnect.");
-    });
-  });
-  $("#signOut").onclick = () => signOut(auth);
 }
 
-function authMessage(code){
-  return ({
-    "auth/invalid-credential":"That email and password don’t match.",
-    "auth/wrong-password":"That email and password don’t match.",
-    "auth/user-not-found":"No account with that email. Create one below.",
-    "auth/email-already-in-use":"That email already has an account. Sign in instead.",
-    "auth/weak-password":"Use at least 6 characters for the password.",
-    "auth/invalid-email":"Enter a valid email address.",
-    "auth/popup-closed-by-user":"Google sign-in was closed before finishing.",
-    "auth/unauthorized-domain":"This site isn’t on Firebase’s authorized domains list yet.",
-    "auth/operation-not-allowed":"This sign-in method isn’t turned on in Firebase.",
-    "auth/admin-restricted-operation":"New accounts are turned off for this salon."
-  })[code] || "Sign-in didn’t work. Try again.";
-}
+/* ---------------- Owner app ---------------- */
+const Owner = (() => {
 
-function renderAuth(){
-  if (!configured){
-    $("#main").innerHTML = `<div class="card" style="margin-top:28px"><h2 style="font-family:var(--display);margin-top:0">Connect Firebase</h2>
-      <p>Paste your Firebase web app settings into <b>firebase-config.js</b>, then reload. The README walks through it.</p></div>`;
-    return;
-  }
-  if (state.user === undefined){ $("#main").innerHTML = `<p class="empty">Checking sign-in…</p>`; return; }
-  $("#main").innerHTML = `
-    <div class="card" style="margin:28px auto 0;max-width:420px">
-      <h2 style="font-family:var(--display);margin:0 0 6px;font-size:1.6rem">Sign in</h2>
-      <p style="color:var(--muted);margin:0 0 18px">Your clients and appointments are private to your account.</p>
-      <button type="button" class="btn ghost" id="gIn" style="width:100%">Continue with Google</button>
-      <p style="text-align:center;color:var(--muted);margin:14px 0">or</p>
-      <form id="eForm" novalidate>
-        <div class="field"><label for="eMail">Email</label><input id="eMail" type="email" autocomplete="email"></div>
-        <div class="field"><label for="ePass">Password</label><input id="ePass" type="password" autocomplete="current-password"></div>
-        <div id="eErr"></div>
-        <button type="submit" class="btn" style="width:100%">Sign in</button>
-        <div class="actions" style="margin-top:12px">
-          <button type="button" class="btn ghost small" id="eNew">Create account</button>
-          <button type="button" class="btn ghost small" id="eReset">Forgot password</button>
-        </div>
-      </form>
-    </div>`;
-  const err = m => { $("#eErr").innerHTML = m ? `<div class="notice">${esc(m)}</div>` : ""; };
-  const creds = () => [$("#eMail").value.trim(), $("#ePass").value];
-  $("#gIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(e => err(authMessage(e.code)));
-  $("#eForm").onsubmit = ev => { ev.preventDefault(); const [m,p] = creds(); if(!m||!p) return err("Enter your email and password."); signInWithEmailAndPassword(auth, m, p).catch(e => err(authMessage(e.code))); };
-  $("#eNew").onclick = () => { const [m,p] = creds(); if(!m||!p) return err("Enter an email and a password to create your account."); createUserWithEmailAndPassword(auth, m, p).catch(e => err(authMessage(e.code))); };
-  $("#eReset").onclick = () => { const [m] = creds(); if(!m) return err("Enter your email first."); sendPasswordResetEmail(auth, m).then(()=>toast("Reset email sent")).catch(e => err(authMessage(e.code))); };
-}
+  /* ---------- helpers ---------- */
+  const $ = s => document.querySelector(s);
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const pad = n => String(n).padStart(2,"0");
+  const iso = d => d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
+  const parse = s => { const [y,m,d] = s.split("-").map(Number); return new Date(y,m-1,d); };
+  const addDays = (s,n) => { const d = parse(s); d.setDate(d.getDate()+n); return iso(d); };
+  const todayISO = () => iso(new Date());
+  const toMin = t => { const [h,m] = (t||"0:0").split(":").map(Number); return h*60+(m||0); };
+  const fmtTime = t => { const m = toMin(t); let h = Math.floor(m/60), mm = m%60; const ap = h>=12?"PM":"AM"; h = h%12||12; return h+":"+pad(mm)+" "+ap; };
+  const endTime = (t,dur) => { const m = toMin(t)+Number(dur||0); return pad(Math.floor(m/60)%24)+":"+pad(m%60); };
+  const money = n => { const v = Number(n)||0; return "$"+(Math.round(v)===v ? v.toFixed(0) : v.toFixed(2)); };
+  const uid = p => p+"_"+Date.now().toString(36)+Math.random().toString(36).slice(2,8);
+  const initials = n => (n||"?").trim().split(/\s+/).slice(0,2).map(w=>w[0]).join("").toUpperCase();
+  const longDate = s => parse(s).toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"});
+  const shortDate = s => parse(s).toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric",year: parse(s).getFullYear()!==new Date().getFullYear()?"numeric":undefined});
+  const digits = p => (p||"").replace(/\D/g,"");
+  const telHref = p => (p||"").replace(/[^\d+]/g,"");
+  const DAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
 
-/* ---------- derived ---------- */
-const apptsOn = date => Object.entries(state.appts).filter(([,a])=>a.date===date).sort((x,y)=>toMin(x[1].start)-toMin(y[1].start));
-const clientName = id => (state.clients[id] && state.clients[id].name) || "Walk-in";
-const activeOn = date => apptsOn(date).filter(([,a])=>a.status!=="cancelled");
-function clashes(date){
-  const list = activeOn(date), set = new Set();
-  for (let i=0;i<list.length;i++) for (let j=i+1;j<list.length;j++){
-    const a=list[i][1], b=list[j][1];
-    const as=toMin(a.start), ae=as+Number(a.duration), bs=toMin(b.start), be=bs+Number(b.duration);
-    if (as<be && bs<ae){ set.add(list[i][0]); set.add(list[j][0]); }
-  }
-  return set;
-}
-function clientHistory(cid){
-  return Object.entries(state.appts).filter(([,a])=>a.clientId===cid).sort((x,y)=> (y[1].date+y[1].start).localeCompare(x[1].date+x[1].start));
-}
-
-/* ---------- routing ---------- */
-function route(){
-  const h = location.hash.replace("#","");
-  state.view = ["schedule","clients","services"].includes(h) ? h : "schedule";
-  render();
-}
-window.addEventListener("hashchange", route);
-
-/* ---------- render ---------- */
-function render(){
-  const signedIn = !!state.user;
-  document.querySelector("nav.tabs").hidden = !signedIn;
-  if (!signedIn){ $("#fab").hidden = true; $("#salonName").textContent = "Salon Book"; renderAuth(); return; }
-  $("#salonName").textContent = state.settings.salonName || "My Salon";
-  document.title = (state.settings.salonName || "Salon") + " · Appointments";
-  document.querySelectorAll("nav.tabs a").forEach(a => {
-    if (a.dataset.view === state.view) a.setAttribute("aria-current","page"); else a.removeAttribute("aria-current");
-  });
-  $("#fab").textContent = state.view === "clients" ? "New client" : "New appointment";
-  $("#fab").hidden = state.view === "services";
-  if (state.view === "schedule") renderSchedule();
-  else if (state.view === "clients") renderClients();
-  else renderServices();
-}
-
-function renderSchedule(){
-  const d = state.date, today = todayISO();
-  const list = apptsOn(d), active = activeOn(d), clash = clashes(d);
-  const booked = active.reduce((s,[,a])=>s+(Number(a.price)||0),0);
-  const earned = list.filter(([,a])=>a.status==="done").reduce((s,[,a])=>s+(Number(a.price)||0),0);
-  const rel = d===today ? "Today" : d===addDays(today,1) ? "Tomorrow" : d===addDays(today,-1) ? "Yesterday" : "";
-
-  // week strip (Mon–Sun containing selected date)
-  const sel = parse(d), dow = (sel.getDay()+6)%7, monday = addDays(d,-dow);
-  let week = "";
-  for (let i=0;i<7;i++){
-    const day = addDays(monday,i), dt = parse(day), n = activeOn(day).length;
-    week += `<button type="button" data-day="${day}" class="${day===d?"sel":""} ${day===today?"today":""}" aria-label="${esc(longDate(day))}, ${n} appointment${n===1?"":"s"}">
-      <span class="wd">${esc(dt.toLocaleDateString(undefined,{weekday:"short"}))}</span>
-      <span class="dn">${dt.getDate()}</span>
-      <span class="dots">${"<i></i>".repeat(Math.min(n,4))}</span></button>`;
-  }
-
-  // timeline range
-  let start = state.settings.dayStart*60, end = state.settings.dayEnd*60;
-  for (const [,a] of list){ start = Math.min(start, Math.floor(toMin(a.start)/60)*60); end = Math.max(end, Math.ceil((toMin(a.start)+Number(a.duration))/60)*60); }
-  const ppm = 1.4, H = (end-start)*ppm;
-  let tl = "";
-  for (let m=start; m<end; m+=60){
-    const y = (m-start)*ppm, h = Math.floor(m/60);
-    tl += `<div class="hour" style="top:${y}px"><span>${(h%12)||12} ${h>=12?"PM":"AM"}</span></div>`;
-    tl += `<div class="half" style="top:${y+30*ppm}px"></div>`;
-    tl += `<div class="slot" style="top:${y}px;height:${30*ppm}px" data-slot="${pad(h)}:00" aria-hidden="true"></div>`;
-    tl += `<div class="slot" style="top:${y+30*ppm}px;height:${30*ppm}px" data-slot="${pad(h)}:30" aria-hidden="true"></div>`;
-  }
-  for (const [id,a] of list){
-    const top = (toMin(a.start)-start)*ppm, h = Math.max(Number(a.duration)*ppm-3, 34);
-    const short = Number(a.duration) < 40;
-    tl += `<button type="button" class="appt ${esc(a.status)} ${clash.has(id)?"clash":""}" data-appt="${esc(id)}" style="top:${top+1.5}px;height:${h}px">
-      ${short ? `<span class="n">${esc(clientName(a.clientId))} <span class="t">· ${esc(fmtTime(a.start))} ${esc(a.service)}</span></span>`
-              : `<span class="t">${esc(fmtTime(a.start))} – ${esc(fmtTime(endTime(a.start,a.duration)))}${clash.has(id)?" · overlaps":""}</span>
-                 <span class="n">${esc(clientName(a.clientId))}</span>
-                 <span class="s">${esc(a.service)}${a.price?" · "+esc(money(a.price)):""}</span>`}
-    </button>`;
-  }
-  if (d===today){
-    const now = new Date(), nm = now.getHours()*60+now.getMinutes();
-    if (nm>=start && nm<=end) tl += `<div class="nowline" style="top:${(nm-start)*ppm}px"></div>`;
-  }
-
-  $("#main").innerHTML = `
-    <div class="dayhead">
-      <div>
-        <h2>${esc(rel || parse(d).toLocaleDateString(undefined,{weekday:"long"}))}</h2>
-        <div class="sub">${esc(longDate(d))}</div>
-      </div>
-      <div class="navbtns">
-        <button class="iconbtn" type="button" id="prev" aria-label="Previous day">‹</button>
-        <button class="pill" type="button" id="today" ${d===today?"disabled":""}>Today</button>
-        <button class="iconbtn" type="button" id="next" aria-label="Next day">›</button>
-      </div>
-    </div>
-    <div class="week">${week}</div>
-    <div class="summary">
-      <span><b>${active.length}</b> appointment${active.length===1?"":"s"}</span>
-      <span><b>${esc(money(booked))}</b> booked</span>
-      ${earned?`<span><b>${esc(money(earned))}</b> done</span>`:""}
-      ${clash.size?`<span style="color:var(--warn)"><b style="color:var(--warn)">${clash.size}</b> overlapping</span>`:""}
-    </div>
-    ${!state.loaded ? `<div class="timeline"><div class="empty">Loading your book…</div></div>` :
-      `<div class="timeline" style="height:${H}px">${tl}</div>
-       ${list.length? "" : `<p class="empty">Nothing booked. Tap a time on the chart to add an appointment.</p>`}`}
-  `;
-  $("#prev").onclick = () => { state.date = addDays(d,-1); render(); };
-  $("#next").onclick = () => { state.date = addDays(d,1); render(); };
-  $("#today").onclick = () => { state.date = today; render(); };
-  document.querySelectorAll(".week button").forEach(b => b.onclick = () => { state.date = b.dataset.day; render(); });
-  document.querySelectorAll(".slot").forEach(s => s.onclick = () => openAppt(null, {date:d, start:s.dataset.slot}));
-  document.querySelectorAll(".appt").forEach(b => b.onclick = () => openAppt(b.dataset.appt));
-}
-
-function renderClients(){
-  const q = state.search.trim().toLowerCase();
-  const rows = Object.entries(state.clients)
-    .filter(([,c]) => !q || (c.name||"").toLowerCase().includes(q) || (c.phone||"").replace(/\D/g,"").includes(q.replace(/\D/g,"")||"~") || (c.email||"").toLowerCase().includes(q))
-    .sort((a,b)=>(a[1].name||"").localeCompare(b[1].name||""));
-  const today = todayISO();
-  let html = "";
-  for (const [id,c] of rows){
-    const hist = clientHistory(id);
-    const past = hist.filter(([,a])=>a.date<=today && a.status==="done");
-    const next = hist.filter(([,a])=>a.date>=today && a.status==="booked").sort((x,y)=>(x[1].date+x[1].start).localeCompare(y[1].date+y[1].start))[0];
-    html += `<button type="button" class="row" data-client="${esc(id)}">
-      <span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span>
-      <span class="main"><b>${esc(c.name)}</b><span class="meta">${esc(c.phone || c.email || "No contact info")}</span></span>
-      <span class="end">${next ? "Next: "+esc(shortDate(next[1].date)) : past[0] ? "Last: "+esc(shortDate(past[0][1].date)) : "New"}</span>
-    </button>`;
-  }
-  const count = Object.keys(state.clients).length;
-  $("#main").innerHTML = `
-    <div class="toolbar"><input type="search" id="search" placeholder="Search by name, phone or email" value="${esc(state.search)}" aria-label="Search clients"></div>
-    <div class="summary"><span><b>${count}</b> client${count===1?"":"s"}</span></div>
-    ${!state.loaded ? `<div class="list"><div class="empty">Loading clients…</div></div>`
-      : rows.length ? `<div class="list">${html}</div>`
-      : `<div class="list"><div class="empty">${count ? "No clients match that search." : "No clients yet. Add your first one, or book an appointment with a new name and they’ll be saved here."}</div></div>`}
-  `;
-  const s = $("#search");
-  s.oninput = () => { state.search = s.value; const pos = s.selectionStart; renderClients(); const n=$("#search"); n.focus(); n.setSelectionRange(pos,pos); };
-  document.querySelectorAll("[data-client]").forEach(b => b.onclick = () => openDetail(b.dataset.client));
-}
-
-function renderServices(){
-  const sv = state.settings.services || [];
-  $("#main").innerHTML = `
-    <h3 class="section">Salon</h3>
-    <div class="card">
-      <div class="field"><label for="sname">Salon name</label><input id="sname" value="${esc(state.settings.salonName)}"></div>
-      <div class="grid2">
-        <div class="field"><label for="dstart">Day starts</label><select id="dstart">${hourOpts(state.settings.dayStart)}</select></div>
-        <div class="field"><label for="dend">Day ends</label><select id="dend">${hourOpts(state.settings.dayEnd)}</select></div>
-      </div>
-    </div>
-    <h3 class="section">Services</h3>
-    <div class="card">
-      <div class="svchead"><span>Service</span><span>Minutes</span><span>Price</span><span></span></div>
-      <div id="svcList">${sv.map(s=>svcRow(s)).join("")}</div>
-      <div class="actions"><button type="button" class="btn ghost small" id="addSvc">Add service</button><div class="r"><button type="button" class="btn" id="saveSet">Save changes</button></div></div>
-    </div>
-    <h3 class="section">Your data</h3>
-    <div class="card"><p style="margin:0">Signed in as ${esc(state.user && (state.user.email || state.user.displayName) || "you")}. Your clients and appointments are stored in Firebase under your account and work offline; changes sync when you’re back online.</p></div>
-  `;
-  const list = $("#svcList");
-  $("#addSvc").onclick = () => { list.insertAdjacentHTML("beforeend", svcRow({id:uid("s"),name:"",duration:60,price:0})); list.lastElementChild.querySelector("input").focus(); bindDel(); };
-  const bindDel = () => list.querySelectorAll("[data-del]").forEach(b => b.onclick = () => b.closest(".svcrow").remove());
-  bindDel();
-  $("#saveSet").onclick = async () => {
-    const services = [...list.querySelectorAll(".svcrow")].map(r => ({
-      id:r.dataset.id, name:r.querySelector(".sn").value.trim(),
-      duration:Math.max(5, Number(r.querySelector(".sd").value)||30), price:Math.max(0, Number(r.querySelector(".sp").value)||0)
-    })).filter(s=>s.name);
-    let ds = Number($("#dstart").value), de = Number($("#dend").value);
-    if (de <= ds) de = Math.min(24, ds+1);
-    await save("settings", {kind:"settings", salonName:$("#sname").value.trim()||"My Salon", services, dayStart:ds, dayEnd:de});
-    toast("Changes saved");
+  const DEFAULT_SERVICES = [
+    {id:"s1",name:"Women’s cut",duration:60,price:65},
+    {id:"s2",name:"Men’s cut",duration:30,price:35},
+    {id:"s3",name:"Blow-dry & style",duration:45,price:45},
+    {id:"s4",name:"Root color",duration:90,price:95},
+    {id:"s5",name:"Full highlights",duration:150,price:180},
+    {id:"s6",name:"Treatment",duration:30,price:30}
+  ];
+  const DEFAULT_HOURS = {
+    0:{open:false,start:"10:00",end:"16:00"}, 1:{open:false,start:"09:00",end:"18:00"},
+    2:{open:true,start:"09:00",end:"18:00"},  3:{open:true,start:"09:00",end:"18:00"},
+    4:{open:true,start:"09:00",end:"19:00"},  5:{open:true,start:"09:00",end:"18:00"},
+    6:{open:true,start:"09:00",end:"16:00"}
   };
-}
-const hourOpts = sel => { let o=""; for(let h=0;h<=24;h++){ o+=`<option value="${h}" ${h===Number(sel)?"selected":""}>${h===24?"Midnight":((h%12)||12)+" "+(h>=12?"PM":"AM")}</option>`; } return o; };
-const svcRow = s => `<div class="svcrow" data-id="${esc(s.id)}">
-  <input class="sn" value="${esc(s.name)}" placeholder="Service name" aria-label="Service name">
-  <input class="sd" type="number" min="5" step="5" value="${esc(s.duration)}" aria-label="Minutes">
-  <input class="sp" type="number" min="0" step="1" value="${esc(s.price)}" aria-label="Price">
-  <button type="button" class="iconbtn" data-del aria-label="Remove service" style="width:36px;height:36px">×</button></div>`;
+  const DEFAULT_SETTINGS = {salonName:"My Salon", services:DEFAULT_SERVICES, dayStart:8, dayEnd:20,
+    bookingOpen:true, hours:DEFAULT_HOURS, windowDays:30, interval:30, leadHours:2, note:""};
+  const STATUSES = [["booked","Booked"],["done","Done"],["noshow","No-show"],["cancelled","Cancelled"]];
 
-/* ---------- appointment dialog ---------- */
-function openAppt(id, preset){
-  const a = id ? state.appts[id] : Object.assign({date:state.date, start:"10:00", duration:60, price:"", service:"", status:"booked", notes:"", clientId:""}, preset||{});
-  const services = state.settings.services || [];
-  const clientOpts = Object.entries(state.clients).sort((x,y)=>(x[1].name||"").localeCompare(y[1].name||"")).map(([,c])=>`<option value="${esc(c.name)}"></option>`).join("");
-  const svcOpts = services.map(s=>`<option value="${esc(s.name)}" ${s.name===a.service?"selected":""}>${esc(s.name)} · ${esc(s.duration)} min · ${esc(money(s.price))}</option>`).join("");
-  const custom = a.service && !services.some(s=>s.name===a.service);
-  const f = $("#apptForm");
-  f.innerHTML = `
-    <h2>${id ? "Edit appointment" : "New appointment"}</h2>
-    <div id="clashNote"></div>
-    <div class="field"><label for="aClient">Client</label>
-      <input id="aClient" list="clientList" autocomplete="off" placeholder="Type a name" value="${esc(a.clientId ? clientName(a.clientId) : "")}" required>
-      <datalist id="clientList">${clientOpts}</datalist></div>
-    <div class="field" id="newPhoneWrap" hidden><label for="aPhone">Phone for new client</label><input id="aPhone" type="tel" placeholder="Optional"></div>
-    <div class="field"><label for="aSvc">Service</label>
-      <select id="aSvc"><option value="">Choose a service</option>${svcOpts}<option value="__other" ${custom?"selected":""}>Something else…</option></select></div>
-    <div class="field" id="otherWrap" ${custom?"":"hidden"}><label for="aOther">Describe the service</label><input id="aOther" value="${custom?esc(a.service):""}"></div>
-    <div class="grid3">
-      <div class="field"><label for="aDate">Date</label><input id="aDate" type="date" value="${esc(a.date)}" required></div>
-      <div class="field"><label for="aTime">Start</label><input id="aTime" type="time" step="300" value="${esc(a.start)}" required></div>
-      <div class="field"><label for="aDur">Minutes</label><input id="aDur" type="number" min="5" step="5" value="${esc(a.duration)}"></div>
-    </div>
-    <div class="grid2">
-      <div class="field"><label for="aPrice">Price</label><input id="aPrice" type="number" min="0" step="1" value="${esc(a.price)}"></div>
-      <div class="field"><label>Ends</label><input id="aEnd" disabled></div>
-    </div>
-    <div class="field"><label>Status</label><div class="statusset">${STATUSES.map(([v,l])=>`<label><input type="radio" name="st" value="${v}" ${a.status===v?"checked":""}><span>${l}</span></label>`).join("")}</div></div>
-    <div class="field"><label for="aNotes">Notes</label><textarea id="aNotes" placeholder="Formula, requests, deposit…">${esc(a.notes)}</textarea></div>
-    <div class="actions">
-      ${id ? `<button type="button" class="btn danger" id="aDel">Delete</button>` : ""}
-      ${id && a.clientId ? `<button type="button" class="btn ghost" id="aRemind">Copy reminder</button>` : ""}
-      <div class="r"><button type="button" class="btn ghost" id="aCancel">Close</button><button type="submit" class="btn">${id ? "Save changes" : "Book appointment"}</button></div>
-    </div>`;
-  const dlg = $("#apptDlg");
-  const upd = () => {
-    const name = $("#aClient").value.trim().toLowerCase();
-    $("#newPhoneWrap").hidden = !name || Object.values(state.clients).some(c=>(c.name||"").toLowerCase()===name);
-    $("#aEnd").value = $("#aTime").value ? fmtTime(endTime($("#aTime").value, $("#aDur").value)) : "";
-    // overlap check
-    const date=$("#aDate").value, s=toMin($("#aTime").value), e=s+Number($("#aDur").value||0);
-    const hit = activeOn(date).find(([oid,o])=> oid!==id && s < toMin(o.start)+Number(o.duration) && toMin(o.start) < e);
-    $("#clashNote").innerHTML = hit && f.querySelector("input[name=st]:checked")?.value!=="cancelled" ? `<div class="notice">This overlaps ${esc(clientName(hit[1].clientId))} at ${esc(fmtTime(hit[1].start))}. You can still book it.</div>` : "";
+  /* ---------- state ---------- */
+  const state = {
+    clients:{}, appts:{}, requests:{},
+    settings:{...DEFAULT_SETTINGS}, settingsSaved:false,
+    date: todayISO(), view:"schedule", search:"", loaded:false,
+    user:undefined, notOwner:false
   };
-  $("#aSvc").onchange = () => {
-    const v = $("#aSvc").value; $("#otherWrap").hidden = v!=="__other";
-    const s = services.find(x=>x.name===v);
-    if (s){ $("#aDur").value = s.duration; $("#aPrice").value = s.price; }
-    upd();
-  };
-  ["aClient","aTime","aDur","aDate"].forEach(k => $("#"+k).addEventListener("input", upd));
-  f.querySelectorAll("input[name=st]").forEach(r=>r.onchange=upd);
-  upd();
-  $("#aCancel").onclick = () => dlg.close();
-  if (id){
-    $("#aDel").onclick = async () => { if (confirm("Delete this appointment? This can’t be undone.")){ await remove(id); dlg.close(); toast("Appointment deleted"); } };
-    const rb = $("#aRemind"); if (rb) rb.onclick = () => copyReminder(a);
+
+  /* ---------- Firebase ---------- */
+  const ownerSet = OWNER_UID && !String(OWNER_UID).startsWith("YOUR_");
+  let coll = null, unsubs = [];
+  const setSync = t => { $("#sync").textContent = t; };
+
+  function save(id, data){
+    if (!coll) return;
+    setDoc(doc(coll, id), data).catch(e => toast(e.code === "permission-denied" ? "Not allowed to save. Check your Firestore rules." : "Couldn’t save. Try again."));
   }
-  f.onsubmit = async ev => {
-    ev.preventDefault();
-    const name = $("#aClient").value.trim();
-    if (!name){ $("#aClient").focus(); toast("Add the client’s name"); return; }
-    if (!$("#aDate").value || !$("#aTime").value){ toast("Pick a date and start time"); return; }
-    let svc = $("#aSvc").value; if (svc==="__other") svc = $("#aOther").value.trim();
-    if (!svc){ toast("Choose a service"); $("#aSvc").focus(); return; }
-    let cid = Object.entries(state.clients).find(([,c])=>(c.name||"").toLowerCase()===name.toLowerCase())?.[0];
-    if (!cid){
-      cid = uid("c");
-      await save(cid, {kind:"client", name, phone:$("#aPhone").value.trim(), email:"", birthday:"", notes:"", created:new Date().toISOString()});
+  function remove(id){
+    if (!coll) return;
+    deleteDoc(doc(coll, id)).catch(() => toast("Couldn’t delete. Try again."));
+  }
+
+  /* Busy times published for the booking page: only start/end minutes per day. */
+  let busyPublished = {}; const ready = {appts:false, reqs:false, busy:false}; let busyTimer;
+  const blockKey = blocks => (blocks||[]).map(b=>b.s+"-"+b.e).join(",");
+  function scheduleBusy(){ clearTimeout(busyTimer); busyTimer = setTimeout(publishBusy, 1500); }
+  function publishBusy(){
+    if (!(ready.appts && ready.reqs && ready.busy) || !fs) return;
+    const today = todayISO(), want = {};
+    const add = (date, start, dur) => { if (date < today) return; (want[date] ||= []).push({s:toMin(start), e:toMin(start)+Number(dur||0)}); };
+    for (const a of Object.values(state.appts)) if (a.status !== "cancelled") add(a.date, a.start, a.duration);
+    for (const r of Object.values(state.requests)) add(r.date, r.start, r.duration);
+    for (const [date, blocks] of Object.entries(want)){
+      blocks.sort((x,y)=>x.s-y.s);
+      if (busyPublished[date] !== blockKey(blocks)) setDoc(doc(fs,"busy",date), {blocks}).catch(()=>{});
     }
-    const data = {kind:"appt", clientId:cid, service:svc, date:$("#aDate").value, start:$("#aTime").value,
-      duration:Math.max(5, Number($("#aDur").value)||30), price:Number($("#aPrice").value)||0,
-      status:f.querySelector("input[name=st]:checked")?.value || "booked", notes:$("#aNotes").value.trim(),
-      created: (id && state.appts[id].created) || new Date().toISOString()};
-    const aid = id || uid("a");
-    await save(aid, data);
-    dlg.close();
-    state.date = data.date;
-    if (state.view!=="schedule" && !$("#detailDlg").open) location.hash = "schedule";
-    render();
-    if ($("#detailDlg").open) openDetail(cid);
-    toast(id ? "Changes saved" : "Appointment booked");
-  };
-  dlg.showModal();
-  if (!id) setTimeout(()=>$("#aClient").focus(), 30);
-}
-
-async function copyReminder(a){
-  const c = state.clients[a.clientId] || {};
-  const first = (c.name||"").split(" ")[0] || "there";
-  const msg = `Hi ${first}, this is a reminder of your ${a.service} appointment at ${state.settings.salonName} on ${longDate(a.date)} at ${fmtTime(a.start)}. Reply to confirm or reschedule. See you then!`;
-  try { await navigator.clipboard.writeText(msg); toast("Reminder copied"); }
-  catch {
-    const t = document.createElement("textarea"); t.value = msg; document.body.appendChild(t); t.select();
-    let ok = false; try { ok = document.execCommand("copy"); } catch {}
-    t.remove(); toast(ok ? "Reminder copied" : "Copy didn’t work in this view");
+    for (const date of Object.keys(busyPublished)) if (!want[date]) deleteDoc(doc(fs,"busy",date)).catch(()=>{});
   }
-}
 
-/* ---------- client dialogs ---------- */
-function openClient(id){
-  const c = id ? state.clients[id] : {name:"",phone:"",email:"",birthday:"",notes:""};
-  const f = $("#clientForm");
-  f.innerHTML = `
-    <h2>${id ? "Edit client" : "New client"}</h2>
-    <div class="field"><label for="cName">Name</label><input id="cName" value="${esc(c.name)}" required></div>
-    <div class="grid2">
-      <div class="field"><label for="cPhone">Phone</label><input id="cPhone" type="tel" value="${esc(c.phone)}"></div>
-      <div class="field"><label for="cBday">Birthday</label><input id="cBday" type="date" value="${esc(c.birthday)}"></div>
-    </div>
-    <div class="field"><label for="cEmail">Email</label><input id="cEmail" type="email" value="${esc(c.email)}"></div>
-    <div class="field"><label for="cNotes">Notes</label><textarea id="cNotes" placeholder="Color formula, allergies, preferences…">${esc(c.notes)}</textarea></div>
-    <div class="actions">
-      ${id ? `<button type="button" class="btn danger" id="cDel">Delete client</button>` : ""}
-      <div class="r"><button type="button" class="btn ghost" id="cCancel">Close</button><button type="submit" class="btn">${id ? "Save changes" : "Add client"}</button></div>
-    </div>`;
-  const dlg = $("#clientDlg");
-  $("#cCancel").onclick = () => dlg.close();
-  if (id) $("#cDel").onclick = async () => {
-    const n = clientHistory(id).length;
-    if (!confirm(`Delete ${c.name}${n?` and their ${n} appointment${n===1?"":"s"}`:""}? This can’t be undone.`)) return;
-    for (const [aid] of clientHistory(id)) await remove(aid);
-    await remove(id); dlg.close(); $("#detailDlg").close(); toast("Client deleted");
-  };
-  f.onsubmit = async ev => {
-    ev.preventDefault();
-    const name = $("#cName").value.trim();
-    if (!name){ $("#cName").focus(); toast("Add the client’s name"); return; }
-    const cid = id || uid("c");
-    await save(cid, {kind:"client", name, phone:$("#cPhone").value.trim(), email:$("#cEmail").value.trim(),
-      birthday:$("#cBday").value, notes:$("#cNotes").value.trim(), created:(id && c.created) || new Date().toISOString()});
-    dlg.close();
-    toast(id ? "Changes saved" : "Client added");
-    if ($("#detailDlg").open || !id) openDetail(cid);
-  };
-  dlg.showModal();
-  setTimeout(()=>$("#cName").focus(), 30);
-}
+  function initStore(){
+    if (!configured){ state.user = null; render(); return; }
+    $("#signOut").onclick = () => signOut(auth);
+    onAuthStateChanged(auth, user => {
+      unsubs.forEach(u => u()); unsubs = [];
+      Object.assign(state, {clients:{}, appts:{}, requests:{}, loaded:false, notOwner:false});
+      Object.assign(ready, {appts:false, reqs:false, busy:false}); busyPublished = {};
+      // A visitor from the booking page has an anonymous session; treat it as signed out here.
+      if (!user || user.isAnonymous){ state.user = null; coll = null; $("#signOut").hidden = true; setSync(""); render(); return; }
+      state.user = user; $("#signOut").hidden = false;
+      if (!ownerSet || user.uid !== OWNER_UID){ state.notOwner = true; coll = null; setSync(""); render(); return; }
 
-function openDetail(id){
-  const c = state.clients[id]; if (!c) return;
-  const hist = clientHistory(id), today = todayISO();
-  const done = hist.filter(([,a])=>a.status==="done");
-  const spent = done.reduce((s,[,a])=>s+(Number(a.price)||0),0);
-  const noshows = hist.filter(([,a])=>a.status==="noshow").length;
-  const upcoming = hist.filter(([,a])=>a.date>=today && a.status==="booked").reverse();
-  const past = hist.filter(([,a])=>!(a.date>=today && a.status==="booked"));
-  const tel = telHref(c.phone);
-  const rowFor = ([aid,a]) => `<button type="button" class="row" data-ap="${esc(aid)}">
-      <span class="main"><b>${esc(a.service)}</b><span class="meta">${esc(shortDate(a.date))} · ${esc(fmtTime(a.start))}</span></span>
-      <span class="end">${esc(money(a.price))}<br>${esc((STATUSES.find(s=>s[0]===a.status)||["",""])[1])}</span></button>`;
-  $("#detail").innerHTML = `
-    <div style="display:flex;gap:14px;align-items:center;margin-bottom:14px">
-      <span class="avatar" style="width:56px;height:56px;font-size:1.3rem" aria-hidden="true">${esc(initials(c.name))}</span>
-      <div><h2 style="margin:0">${esc(c.name)}</h2>
-      <div class="sub" style="color:var(--muted)">${done.length} visit${done.length===1?"":"s"} · ${esc(money(spent))} spent${noshows?` · ${noshows} no-show${noshows===1?"":"s"}`:""}</div></div>
-    </div>
-    <dl class="kv">
-      ${c.phone?`<dt>Phone</dt><dd>${esc(c.phone)}</dd>`:""}
-      ${c.email?`<dt>Email</dt><dd>${esc(c.email)}</dd>`:""}
-      ${c.birthday?`<dt>Birthday</dt><dd>${esc(parse(c.birthday).toLocaleDateString(undefined,{month:"long",day:"numeric"}))}</dd>`:""}
-      ${c.notes?`<dt>Notes</dt><dd style="white-space:pre-wrap">${esc(c.notes)}</dd>`:""}
-    </dl>
-    <div class="linkrow">
-      <button type="button" class="btn small" id="dBook">Book appointment</button>
-      ${tel?`<a class="btn ghost small" href="tel:${esc(tel)}">Call</a><a class="btn ghost small" href="sms:${esc(tel)}">Text</a>`:""}
-      <button type="button" class="btn ghost small" id="dEdit">Edit</button>
-    </div>
-    ${upcoming.length?`<h3 class="section">Upcoming</h3><div class="list">${upcoming.map(rowFor).join("")}</div>`:""}
-    <h3 class="section">History</h3>
-    ${past.length?`<div class="list">${past.map(rowFor).join("")}</div>`:`<p style="color:var(--muted)">No past visits yet.</p>`}
-    <div class="actions"><div class="r"><button type="button" class="btn ghost" id="dClose">Close</button></div></div>`;
-  const dlg = $("#detailDlg");
-  $("#dClose").onclick = () => dlg.close();
-  $("#dEdit").onclick = () => openClient(id);
-  $("#dBook").onclick = () => openAppt(null, {clientId:id, date: todayISO() > state.date ? todayISO() : state.date});
-  $("#detail").querySelectorAll("[data-ap]").forEach(b => b.onclick = () => openAppt(b.dataset.ap));
-  if (!dlg.open) dlg.showModal();
-}
+      setSync("Loading…"); render();
+      coll = collection(fs, "users", user.uid, "records");
+      unsubs.push(onSnapshot(coll, { includeMetadataChanges:true }, snap => {
+        setSync(snap.metadata.hasPendingWrites ? "Saving…" : snap.metadata.fromCache ? "Offline · changes will sync" : "Synced");
+        const clients = {}, appts = {};
+        for (const d of snap.docs){ const v = d.data(); if (v.kind==="client") clients[d.id]=v; else if (v.kind==="appt") appts[d.id]=v; }
+        state.clients = clients; state.appts = appts; state.loaded = true;
+        if (!snap.metadata.fromCache) ready.appts = true;
+        scheduleBusy(); render();
+      }, err => setSync(err.code==="permission-denied" ? "No access. Check Firestore rules." : "Sync stopped. Reload to reconnect.")));
 
-/* ---------- misc ---------- */
-let tt;
-function toast(t){ const el=$("#toast"); el.textContent=t; el.classList.add("show"); clearTimeout(tt); tt=setTimeout(()=>el.classList.remove("show"),2200); }
-$("#fab").onclick = () => state.view==="clients" ? openClient(null) : openAppt(null, {date:state.date});
-document.querySelectorAll("dialog").forEach(d => d.addEventListener("click", e => { if (e.target===d) d.close(); }));
-setInterval(()=>{ if (state.view==="schedule" && !document.querySelector("dialog[open]")) renderSchedule(); }, 60000);
+      unsubs.push(onSnapshot(doc(fs,"public","salon"), snap => {
+        state.settingsSaved = snap.exists();
+        state.settings = Object.assign({...DEFAULT_SETTINGS}, snap.exists() ? snap.data() : {});
+        state.settings.hours = Object.assign({}, DEFAULT_HOURS, state.settings.hours || {});
+        render();
+      }, ()=>{}));
 
-route();
-initStore();
+      unsubs.push(onSnapshot(query(collection(fs,"requests"), where("status","==","pending")), { includeMetadataChanges:true }, snap => {
+        const reqs = {}; for (const d of snap.docs) reqs[d.id] = d.data();
+        state.requests = reqs;
+        if (!snap.metadata.fromCache) ready.reqs = true;
+        scheduleBusy(); render();
+      }, ()=>{}));
+
+      unsubs.push(onSnapshot(collection(fs,"busy"), { includeMetadataChanges:true }, snap => {
+        const map = {}; for (const d of snap.docs) map[d.id] = blockKey(d.data().blocks);
+        busyPublished = map;
+        if (!snap.metadata.fromCache){ ready.busy = true; scheduleBusy(); }
+      }, ()=>{}));
+    });
+  }
+
+  /* ---------- sign-in screens ---------- */
+  function authMessage(code){
+    return ({
+      "auth/invalid-credential":"That email and password don’t match.",
+      "auth/wrong-password":"That email and password don’t match.",
+      "auth/user-not-found":"No account with that email.",
+      "auth/email-already-in-use":"That email already has an account. Sign in instead.",
+      "auth/weak-password":"Use at least 6 characters for the password.",
+      "auth/invalid-email":"Enter a valid email address.",
+      "auth/popup-closed-by-user":"Google sign-in was closed before finishing.",
+      "auth/unauthorized-domain":"This site isn’t on Firebase’s authorized domains list yet.",
+      "auth/operation-not-allowed":"This sign-in method isn’t turned on in Firebase."
+    })[code] || "Sign-in didn’t work. Try again.";
+  }
+  function renderAuth(){
+    const m = $("#main");
+    if (!configured){
+      m.innerHTML = `<div class="card" style="margin-top:28px"><h2 style="font-family:var(--display);margin-top:0">Connect Firebase</h2>
+        <p>Paste your Firebase web app settings into <b>firebaseConfig</b> near the top of index.html, then reload.</p></div>`;
+      return;
+    }
+    if (state.user === undefined){ m.innerHTML = `<p class="empty">Checking sign-in…</p>`; return; }
+    if (state.notOwner){
+      m.innerHTML = `<div class="card" style="margin:28px auto 0;max-width:520px">
+        <h2 style="font-family:var(--display);margin:0 0 8px">Not the owner account</h2>
+        <p>You’re signed in as ${esc(state.user.email || state.user.displayName || "this account")}, which isn’t set as the salon owner.</p>
+        ${ownerSet ? `<p class="muted">Sign out and use the owner’s account.</p>` :
+          `<p>If this is the owner’s account, copy this ID into <b>OWNER_UID</b> near the top of index.html and into your Firestore rules, then publish the rules:</p>
+           <p><code style="font-size:1rem;overflow-wrap:anywhere;background:var(--surface-2);padding:6px 10px;border-radius:8px;display:inline-block">${esc(state.user.uid)}</code></p>`}
+      </div>`;
+      return;
+    }
+    m.innerHTML = `
+      <div class="card" style="margin:28px auto 0;max-width:420px">
+        <h2 style="font-family:var(--display);margin:0 0 6px;font-size:1.6rem">Owner sign in</h2>
+        <p class="muted" style="margin:0 0 18px">Clients book from the <a href="#">booking page</a> and don’t need an account.</p>
+        <button type="button" class="btn ghost" id="gIn" style="width:100%">Continue with Google</button>
+        <p style="text-align:center" class="muted">or</p>
+        <form id="eForm" novalidate>
+          <div class="field"><label for="eMail">Email</label><input id="eMail" type="email" autocomplete="email"></div>
+          <div class="field"><label for="ePass">Password</label><input id="ePass" type="password" autocomplete="current-password"></div>
+          <div id="eErr"></div>
+          <button type="submit" class="btn" style="width:100%">Sign in</button>
+          <div class="actions" style="margin-top:12px">
+            ${ownerSet ? "" : `<button type="button" class="btn ghost small" id="eNew">Create owner account</button>`}
+            <button type="button" class="btn ghost small" id="eReset">Forgot password</button>
+          </div>
+        </form>
+      </div>`;
+    const err = t => { $("#eErr").innerHTML = t ? `<div class="notice">${esc(t)}</div>` : ""; };
+    const creds = () => [$("#eMail").value.trim(), $("#ePass").value];
+    $("#gIn").onclick = () => signInWithPopup(auth, new GoogleAuthProvider()).catch(e => err(authMessage(e.code)));
+    $("#eForm").onsubmit = ev => { ev.preventDefault(); const [a,b] = creds(); if(!a||!b) return err("Enter your email and password."); signInWithEmailAndPassword(auth,a,b).catch(e=>err(authMessage(e.code))); };
+    const nb = $("#eNew"); if (nb) nb.onclick = () => { const [a,b] = creds(); if(!a||!b) return err("Enter an email and a password to create the account."); createUserWithEmailAndPassword(auth,a,b).catch(e=>err(authMessage(e.code))); };
+    $("#eReset").onclick = () => { const [a] = creds(); if(!a) return err("Enter your email first."); sendPasswordResetEmail(auth,a).then(()=>toast("Reset email sent")).catch(e=>err(authMessage(e.code))); };
+  }
+
+  /* ---------- derived ---------- */
+  const apptsOn = date => Object.entries(state.appts).filter(([,a])=>a.date===date).sort((x,y)=>toMin(x[1].start)-toMin(y[1].start));
+  const clientName = id => (state.clients[id] && state.clients[id].name) || "Walk-in";
+  const activeOn = date => apptsOn(date).filter(([,a])=>a.status!=="cancelled");
+  function clashes(date){
+    const list = activeOn(date), set = new Set();
+    for (let i=0;i<list.length;i++) for (let j=i+1;j<list.length;j++){
+      const a=list[i][1], b=list[j][1];
+      const as=toMin(a.start), ae=as+Number(a.duration), bs=toMin(b.start), be=bs+Number(b.duration);
+      if (as<be && bs<ae){ set.add(list[i][0]); set.add(list[j][0]); }
+    }
+    return set;
+  }
+  const clientHistory = cid => Object.entries(state.appts).filter(([,a])=>a.clientId===cid).sort((x,y)=>(y[1].date+y[1].start).localeCompare(x[1].date+x[1].start));
+  function overlapWith(date, start, dur, skipId){
+    const s = toMin(start), e = s + Number(dur||0);
+    return activeOn(date).find(([oid,o]) => oid!==skipId && s < toMin(o.start)+Number(o.duration) && toMin(o.start) < e);
+  }
+  function matchClient(r){
+    const ph = digits(r.phone), em = (r.email||"").toLowerCase(), nm = (r.name||"").trim().toLowerCase();
+    return Object.entries(state.clients).find(([,c]) => (ph && digits(c.phone)===ph) || (em && (c.email||"").toLowerCase()===em))?.[0]
+        || Object.entries(state.clients).find(([,c]) => (c.name||"").trim().toLowerCase()===nm)?.[0] || null;
+  }
+
+  /* ---------- routing & render ---------- */
+  const VIEWS = ["schedule","requests","clients","settings"];
+  function route(){ if (!isOwnerMode()) return; settingsDirty = false; const h = location.hash.replace(/^#owner-?/,""); state.view = VIEWS.includes(h) ? h : "schedule"; render(); }
+  window.addEventListener("hashchange", route);
+
+  function render(){
+    const owner = state.user && !state.notOwner;
+    document.querySelector("nav.tabs").hidden = !owner;
+    if (!owner){ $("#fab").hidden = true; $("#salonName").textContent = "Salon Book"; renderAuth(); return; }
+    $("#salonName").textContent = state.settings.salonName || "My Salon";
+    if (isOwnerMode()) document.title = (state.settings.salonName || "Salon") + " · Owner";
+    document.querySelectorAll("nav.tabs a").forEach(a => a.dataset.view === state.view ? a.setAttribute("aria-current","page") : a.removeAttribute("aria-current"));
+    const n = Object.keys(state.requests).length, b = $("#reqBadge");
+    b.hidden = !n; b.textContent = n;
+    $("#fab").textContent = state.view === "clients" ? "New client" : "New appointment";
+    $("#fab").hidden = state.view === "settings" || state.view === "requests";
+    if (state.view === "schedule") renderSchedule();
+    else if (state.view === "requests") renderRequests();
+    else if (state.view === "clients") renderClients();
+    else if (!settingsDirty) renderSettings();
+  }
+
+  function renderSchedule(){
+    const d = state.date, today = todayISO();
+    const list = apptsOn(d), active = activeOn(d), clash = clashes(d);
+    const booked = active.reduce((s,[,a])=>s+(Number(a.price)||0),0);
+    const earned = list.filter(([,a])=>a.status==="done").reduce((s,[,a])=>s+(Number(a.price)||0),0);
+    const pendingToday = Object.values(state.requests).filter(r=>r.date===d);
+    const rel = d===today ? "Today" : d===addDays(today,1) ? "Tomorrow" : d===addDays(today,-1) ? "Yesterday" : "";
+
+    const sel = parse(d), dow = (sel.getDay()+6)%7, monday = addDays(d,-dow);
+    let week = "";
+    for (let i=0;i<7;i++){
+      const day = addDays(monday,i), dt = parse(day), n = activeOn(day).length;
+      week += `<button type="button" data-day="${day}" class="${day===d?"sel":""} ${day===today?"today":""}" aria-label="${esc(longDate(day))}, ${n} appointment${n===1?"":"s"}">
+        <span class="wd">${esc(dt.toLocaleDateString(undefined,{weekday:"short"}))}</span>
+        <span class="dn">${dt.getDate()}</span>
+        <span class="dots">${"<i></i>".repeat(Math.min(n,4))}</span></button>`;
+    }
+
+    let start = state.settings.dayStart*60, end = state.settings.dayEnd*60;
+    for (const [,a] of list){ start = Math.min(start, Math.floor(toMin(a.start)/60)*60); end = Math.max(end, Math.ceil((toMin(a.start)+Number(a.duration))/60)*60); }
+    const ppm = 1.4, H = (end-start)*ppm;
+    let tl = "";
+    for (let m=start; m<end; m+=60){
+      const y = (m-start)*ppm, h = Math.floor(m/60);
+      tl += `<div class="hour" style="top:${y}px"><span>${(h%12)||12} ${h>=12?"PM":"AM"}</span></div>`;
+      tl += `<div class="half" style="top:${y+30*ppm}px"></div>`;
+      tl += `<div class="slot" style="top:${y}px;height:${30*ppm}px" data-slot="${pad(h)}:00" aria-hidden="true"></div>`;
+      tl += `<div class="slot" style="top:${y+30*ppm}px;height:${30*ppm}px" data-slot="${pad(h)}:30" aria-hidden="true"></div>`;
+    }
+    for (const [id,a] of list){
+      const top = (toMin(a.start)-start)*ppm, h = Math.max(Number(a.duration)*ppm-3, 34);
+      const short = Number(a.duration) < 40;
+      tl += `<button type="button" class="appt ${esc(a.status)} ${clash.has(id)?"clash":""}" data-appt="${esc(id)}" style="top:${top+1.5}px;height:${h}px">
+        ${short ? `<span class="n">${esc(clientName(a.clientId))} <span class="t">· ${esc(fmtTime(a.start))} ${esc(a.service)}</span></span>`
+                : `<span class="t">${esc(fmtTime(a.start))} – ${esc(fmtTime(endTime(a.start,a.duration)))}${clash.has(id)?" · overlaps":""}</span>
+                   <span class="n">${esc(clientName(a.clientId))}</span>
+                   <span class="s">${esc(a.service)}${a.price?" · "+esc(money(a.price)):""}</span>`}
+      </button>`;
+    }
+    if (d===today){
+      const now = new Date(), nm = now.getHours()*60+now.getMinutes();
+      if (nm>=start && nm<=end) tl += `<div class="nowline" style="top:${(nm-start)*ppm}px"></div>`;
+    }
+
+    $("#main").innerHTML = `
+      <div class="dayhead">
+        <div><h2>${esc(rel || parse(d).toLocaleDateString(undefined,{weekday:"long"}))}</h2><div class="sub">${esc(longDate(d))}</div></div>
+        <div class="navbtns">
+          <button class="iconbtn" type="button" id="prev" aria-label="Previous day">‹</button>
+          <button class="pill" type="button" id="today" ${d===today?"disabled":""}>Today</button>
+          <button class="iconbtn" type="button" id="next" aria-label="Next day">›</button>
+        </div>
+      </div>
+      <div class="week">${week}</div>
+      <div class="summary">
+        <span><b>${active.length}</b> appointment${active.length===1?"":"s"}</span>
+        <span><b>${esc(money(booked))}</b> booked</span>
+        ${earned?`<span><b>${esc(money(earned))}</b> done</span>`:""}
+        ${clash.size?`<span style="color:var(--warn)"><b style="color:var(--warn)">${clash.size}</b> overlapping</span>`:""}
+        ${pendingToday.length?`<a href="#owner-requests" style="color:var(--now)"><b style="color:var(--now)">${pendingToday.length}</b> request${pendingToday.length===1?"":"s"} waiting</a>`:""}
+      </div>
+      ${!state.loaded ? `<div class="timeline"><div class="empty">Loading your book…</div></div>` :
+        `<div class="timeline" style="height:${H}px">${tl}</div>
+         ${list.length? "" : `<p class="empty">Nothing booked. Tap a time on the chart to add an appointment.</p>`}`}`;
+    $("#prev").onclick = () => { state.date = addDays(d,-1); render(); };
+    $("#next").onclick = () => { state.date = addDays(d,1); render(); };
+    $("#today").onclick = () => { state.date = today; render(); };
+    document.querySelectorAll(".week button").forEach(b => b.onclick = () => { state.date = b.dataset.day; render(); });
+    document.querySelectorAll(".slot").forEach(s => s.onclick = () => openAppt(null, {date:d, start:s.dataset.slot}));
+    document.querySelectorAll(".appt").forEach(b => b.onclick = () => openAppt(b.dataset.appt));
+  }
+
+  function renderRequests(){
+    const list = Object.entries(state.requests).sort((a,b)=>(a[1].date+a[1].start).localeCompare(b[1].date+b[1].start));
+    const off = !state.settingsSaved || !state.settings.bookingOpen;
+    $("#main").innerHTML = `
+      <h3 class="section">Appointment requests</h3>
+      ${off ? `<div class="notice">${!state.settingsSaved ? "Online booking is off until you save your Settings once." : "Online booking is turned off in Settings, so clients can’t send new requests."}</div>` : ""}
+      ${!list.length ? `<div class="card"><p class="muted" style="margin:0">No requests waiting. New ones from your booking page appear here.</p></div>` :
+        list.map(([id,r]) => {
+          const hit = overlapWith(r.date, r.start, r.duration);
+          const known = matchClient(r);
+          return `<div class="card req">
+            <h4>${esc(r.name)}${known?` <span class="chip accepted">Returning client</span>`:` <span class="chip">New client</span>`}</h4>
+            <div class="when">${esc(shortDate(r.date))}, ${esc(fmtTime(r.start))} – ${esc(fmtTime(endTime(r.start,r.duration)))}</div>
+            <div>${esc(r.service)} · ${esc(r.duration)} min${r.price?" · "+esc(money(r.price)):""}</div>
+            <div class="muted">${esc([r.phone, r.email].filter(Boolean).join(" · "))}</div>
+            ${r.notes?`<p style="white-space:pre-wrap;margin:8px 0 0">“${esc(r.notes)}”</p>`:""}
+            ${hit?`<div class="notice" style="margin:10px 0 0">Overlaps ${esc(clientName(hit[1].clientId))} at ${esc(fmtTime(hit[1].start))}.</div>`:""}
+            <div class="linkrow">
+              <button type="button" class="btn small" data-accept="${esc(id)}">Review &amp; accept</button>
+              <button type="button" class="btn ghost small" data-decline="${esc(id)}">Decline</button>
+              ${telHref(r.phone)?`<a class="btn ghost small" href="tel:${esc(telHref(r.phone))}">Call</a><a class="btn ghost small" href="sms:${esc(telHref(r.phone))}">Text</a>`:""}
+            </div>
+          </div>`;}).join("")}`;
+    document.querySelectorAll("[data-accept]").forEach(b => b.onclick = () => {
+      const id = b.dataset.accept, r = state.requests[id], cid = matchClient(r);
+      const svc = (state.settings.services||[]).find(s=>s.id===r.serviceId);
+      openAppt(null, {date:r.date, start:r.start, duration:r.duration, price:r.price, service: svc ? svc.name : r.service,
+        clientId: cid || "", newName: cid ? "" : r.name, newPhone: r.phone, newEmail: r.email,
+        notes: r.notes ? "Client note: " + r.notes : "", requestId:id});
+    });
+    document.querySelectorAll("[data-decline]").forEach(b => b.onclick = () => {
+      const r = state.requests[b.dataset.decline];
+      if (!confirm(`Decline ${r.name}’s request for ${shortDate(r.date)} at ${fmtTime(r.start)}? They’ll see it wasn’t available.`)) return;
+      updateDoc(doc(fs,"requests",b.dataset.decline), {status:"declined"}).catch(()=>toast("Couldn’t update. Try again."));
+      toast("Request declined");
+    });
+  }
+
+  function renderClients(){
+    const q = state.search.trim().toLowerCase(), qd = digits(q);
+    const rows = Object.entries(state.clients)
+      .filter(([,c]) => !q || (c.name||"").toLowerCase().includes(q) || (qd && digits(c.phone).includes(qd)) || (c.email||"").toLowerCase().includes(q))
+      .sort((a,b)=>(a[1].name||"").localeCompare(b[1].name||""));
+    const today = todayISO();
+    let html = "";
+    for (const [id,c] of rows){
+      const hist = clientHistory(id);
+      const past = hist.filter(([,a])=>a.date<=today && a.status==="done");
+      const next = hist.filter(([,a])=>a.date>=today && a.status==="booked").sort((x,y)=>(x[1].date+x[1].start).localeCompare(y[1].date+y[1].start))[0];
+      html += `<button type="button" class="row" data-client="${esc(id)}">
+        <span class="avatar" aria-hidden="true">${esc(initials(c.name))}</span>
+        <span class="main"><b>${esc(c.name)}</b><span class="meta">${esc(c.phone || c.email || "No contact info")}</span></span>
+        <span class="end">${next ? "Next: "+esc(shortDate(next[1].date)) : past[0] ? "Last: "+esc(shortDate(past[0][1].date)) : "New"}</span></button>`;
+    }
+    const count = Object.keys(state.clients).length;
+    $("#main").innerHTML = `
+      <div class="toolbar"><input type="search" id="search" placeholder="Search by name, phone or email" value="${esc(state.search)}" aria-label="Search clients"></div>
+      <div class="summary"><span><b>${count}</b> client${count===1?"":"s"}</span></div>
+      ${!state.loaded ? `<div class="list"><div class="empty">Loading clients…</div></div>`
+        : rows.length ? `<div class="list">${html}</div>`
+        : `<div class="list"><div class="empty">${count ? "No clients match that search." : "No clients yet. Add one, or accept a request and they’ll be saved here."}</div></div>`}`;
+    const s = $("#search");
+    s.oninput = () => { state.search = s.value; const pos = s.selectionStart; renderClients(); const n=$("#search"); n.focus(); n.setSelectionRange(pos,pos); };
+    document.querySelectorAll("[data-client]").forEach(b => b.onclick = () => openDetail(b.dataset.client));
+  }
+
+  /* ---------- settings ---------- */
+  let settingsDirty = false;
+  const hourOpts = sel => { let o=""; for(let h=0;h<=24;h++) o+=`<option value="${h}" ${h===Number(sel)?"selected":""}>${h===24?"Midnight":((h%12)||12)+" "+(h>=12?"PM":"AM")}</option>`; return o; };
+  const svcRow = s => `<div class="svcrow" data-id="${esc(s.id)}">
+    <input class="sn" value="${esc(s.name)}" placeholder="Service name" aria-label="Service name">
+    <input class="sd" type="number" min="5" step="5" value="${esc(s.duration)}" aria-label="Minutes">
+    <input class="sp" type="number" min="0" step="1" value="${esc(s.price)}" aria-label="Price">
+    <button type="button" class="iconbtn" data-del aria-label="Remove service" style="width:36px;height:36px">×</button></div>`;
+  function renderSettings(){
+    const st = state.settings, sv = st.services || [];
+    const order = [1,2,3,4,5,6,0];
+    const bookUrl = location.href.split("#")[0];
+    $("#main").innerHTML = `
+      <h3 class="section">Online booking</h3>
+      <div class="card">
+        <label class="switch"><input type="checkbox" id="bOpen" ${st.bookingOpen?"checked":""}> Accept appointment requests online</label>
+        <p class="muted" style="margin:8px 0 14px">Your booking page: <a href="${esc(bookUrl)}" target="_blank" rel="noopener">${esc(bookUrl)}</a></p>
+        <div class="grid3">
+          <div class="field"><label for="bWin">Book up to (days)</label><input id="bWin" type="number" min="1" max="180" value="${esc(st.windowDays)}"></div>
+          <div class="field"><label for="bInt">Time slots every</label><select id="bInt">${[15,30,45,60].map(n=>`<option value="${n}" ${n===Number(st.interval)?"selected":""}>${n} min</option>`).join("")}</select></div>
+          <div class="field"><label for="bLead">Notice needed</label><select id="bLead">${[0,1,2,4,12,24,48].map(n=>`<option value="${n}" ${n===Number(st.leadHours)?"selected":""}>${n===0?"None":n+" hours"}</option>`).join("")}</select></div>
+        </div>
+        <div class="field"><label for="bNote">Message on booking page</label><textarea id="bNote" placeholder="e.g. Cash or card. Please arrive with dry hair for cuts.">${esc(st.note)}</textarea></div>
+        <label style="margin-top:6px">Opening hours</label>
+        ${order.map(i => { const h = st.hours[i] || DEFAULT_HOURS[i]; return `<div class="hoursrow" data-day="${i}">
+          <label class="day"><input type="checkbox" class="hOpen" ${h.open?"checked":""}>${DAYS[i].slice(0,3)}</label>
+          <input type="time" class="hS" step="900" value="${esc(h.start)}" aria-label="${DAYS[i]} opens">
+          <input type="time" class="hE" step="900" value="${esc(h.end)}" aria-label="${DAYS[i]} closes"></div>`; }).join("")}
+      </div>
+      <h3 class="section">Salon</h3>
+      <div class="card">
+        <div class="field"><label for="sname">Salon name</label><input id="sname" value="${esc(st.salonName)}"></div>
+        <div class="grid2">
+          <div class="field"><label for="dstart">Schedule chart starts</label><select id="dstart">${hourOpts(st.dayStart)}</select></div>
+          <div class="field"><label for="dend">Schedule chart ends</label><select id="dend">${hourOpts(st.dayEnd)}</select></div>
+        </div>
+      </div>
+      <h3 class="section">Services</h3>
+      <div class="card">
+        <p class="muted" style="margin-top:0">Clients choose from these on the booking page.</p>
+        <div class="svchead"><span>Service</span><span>Minutes</span><span>Price</span><span></span></div>
+        <div id="svcList">${sv.map(svcRow).join("")}</div>
+        <button type="button" class="btn ghost small" id="addSvc">Add service</button>
+      </div>
+      <div class="actions" style="margin-top:20px"><div class="r"><button type="button" class="btn" id="saveSet">Save settings</button></div></div>
+      <p class="muted">Signed in as ${esc(state.user.email || state.user.displayName || "owner")}. Your clients and appointments are private to this account. The booking page only sees your services, hours and which times are taken.</p>`;
+    const list = $("#svcList");
+    $("#main").addEventListener("input", () => { settingsDirty = true; });
+    const bindDel = () => list.querySelectorAll("[data-del]").forEach(b => b.onclick = () => { b.closest(".svcrow").remove(); settingsDirty = true; });
+    $("#addSvc").onclick = () => { list.insertAdjacentHTML("beforeend", svcRow({id:uid("s"),name:"",duration:60,price:0})); list.lastElementChild.querySelector("input").focus(); bindDel(); settingsDirty = true; };
+    bindDel();
+    $("#saveSet").onclick = () => {
+      const services = [...list.querySelectorAll(".svcrow")].map(r => ({
+        id:r.dataset.id, name:r.querySelector(".sn").value.trim(),
+        duration:Math.max(5, Math.round(Number(r.querySelector(".sd").value)||30)), price:Math.max(0, Number(r.querySelector(".sp").value)||0)
+      })).filter(s=>s.name);
+      const hours = {};
+      document.querySelectorAll(".hoursrow").forEach(r => {
+        let s = r.querySelector(".hS").value || "09:00", e = r.querySelector(".hE").value || "17:00";
+        if (toMin(e) <= toMin(s)) e = endTime(s, 60);
+        hours[r.dataset.day] = {open:r.querySelector(".hOpen").checked, start:s, end:e};
+      });
+      let ds = Number($("#dstart").value), de = Number($("#dend").value);
+      if (de <= ds) de = Math.min(24, ds+1);
+      const data = {salonName:$("#sname").value.trim()||"My Salon", services, dayStart:ds, dayEnd:de,
+        bookingOpen:$("#bOpen").checked, hours, windowDays:Math.min(180, Math.max(1, Number($("#bWin").value)||30)),
+        interval:Number($("#bInt").value)||30, leadHours:Number($("#bLead").value)||0, note:$("#bNote").value.trim().slice(0,600)};
+      settingsDirty = false;
+      setDoc(doc(fs,"public","salon"), data).catch(e => toast(e.code==="permission-denied" ? "Not allowed. Check OWNER_UID in your rules." : "Couldn’t save settings."));
+      state.settings = Object.assign({...DEFAULT_SETTINGS}, data);
+      toast("Settings saved");
+      renderSettings();
+    };
+  }
+
+  /* ---------- appointment dialog ---------- */
+  function openAppt(id, preset){
+    const a = id ? state.appts[id] : Object.assign({date:state.date, start:"10:00", duration:60, price:"", service:"", status:"booked", notes:"", clientId:""}, preset||{});
+    const reqId = !id && preset && preset.requestId;
+    const services = state.settings.services || [];
+    const clientOpts = Object.entries(state.clients).sort((x,y)=>(x[1].name||"").localeCompare(y[1].name||"")).map(([,c])=>`<option value="${esc(c.name)}"></option>`).join("");
+    const svcOpts = services.map(s=>`<option value="${esc(s.name)}" ${s.name===a.service?"selected":""}>${esc(s.name)} · ${esc(s.duration)} min · ${esc(money(s.price))}</option>`).join("");
+    const custom = a.service && !services.some(s=>s.name===a.service);
+    const f = $("#apptForm");
+    f.innerHTML = `
+      <h2>${id ? "Edit appointment" : reqId ? "Accept request" : "New appointment"}</h2>
+      <div id="clashNote"></div>
+      <div class="field"><label for="aClient">Client</label>
+        <input id="aClient" list="clientList" autocomplete="off" placeholder="Type a name" value="${esc(a.clientId ? clientName(a.clientId) : (a.newName||""))}" required>
+        <datalist id="clientList">${clientOpts}</datalist></div>
+      <div class="field" id="newPhoneWrap" hidden><label for="aPhone">Phone for new client</label><input id="aPhone" type="tel" placeholder="Optional" value="${esc(a.newPhone||"")}"></div>
+      <div class="field"><label for="aSvc">Service</label>
+        <select id="aSvc"><option value="">Choose a service</option>${svcOpts}<option value="__other" ${custom?"selected":""}>Something else…</option></select></div>
+      <div class="field" id="otherWrap" ${custom?"":"hidden"}><label for="aOther">Describe the service</label><input id="aOther" value="${custom?esc(a.service):""}"></div>
+      <div class="grid3">
+        <div class="field"><label for="aDate">Date</label><input id="aDate" type="date" value="${esc(a.date)}" required></div>
+        <div class="field"><label for="aTime">Start</label><input id="aTime" type="time" step="300" value="${esc(a.start)}" required></div>
+        <div class="field"><label for="aDur">Minutes</label><input id="aDur" type="number" min="5" step="5" value="${esc(a.duration)}"></div>
+      </div>
+      <div class="grid2">
+        <div class="field"><label for="aPrice">Price</label><input id="aPrice" type="number" min="0" step="1" value="${esc(a.price)}"></div>
+        <div class="field"><label>Ends</label><input id="aEnd" disabled></div>
+      </div>
+      ${reqId ? "" : `<div class="field"><label>Status</label><div class="statusset">${STATUSES.map(([v,l])=>`<label><input type="radio" name="st" value="${v}" ${a.status===v?"checked":""}><span>${l}</span></label>`).join("")}</div></div>`}
+      <div class="field"><label for="aNotes">Notes</label><textarea id="aNotes" placeholder="Formula, requests, deposit…">${esc(a.notes)}</textarea></div>
+      <div class="actions">
+        ${id ? `<button type="button" class="btn danger" id="aDel">Delete</button>` : ""}
+        ${id && a.clientId ? `<button type="button" class="btn ghost" id="aRemind">Copy reminder</button>` : ""}
+        <div class="r"><button type="button" class="btn ghost" id="aCancel">Close</button><button type="submit" class="btn">${id ? "Save changes" : reqId ? "Accept & book" : "Book appointment"}</button></div>
+      </div>`;
+    const dlg = $("#apptDlg");
+    const upd = () => {
+      const name = $("#aClient").value.trim().toLowerCase();
+      $("#newPhoneWrap").hidden = !name || Object.values(state.clients).some(c=>(c.name||"").toLowerCase()===name);
+      $("#aEnd").value = $("#aTime").value ? fmtTime(endTime($("#aTime").value, $("#aDur").value)) : "";
+      const hit = overlapWith($("#aDate").value, $("#aTime").value, $("#aDur").value, id);
+      const st = f.querySelector("input[name=st]:checked")?.value;
+      $("#clashNote").innerHTML = hit && st!=="cancelled" ? `<div class="notice">This overlaps ${esc(clientName(hit[1].clientId))} at ${esc(fmtTime(hit[1].start))}. You can still book it.</div>` : "";
+    };
+    $("#aSvc").onchange = () => {
+      const v = $("#aSvc").value; $("#otherWrap").hidden = v!=="__other";
+      const s = services.find(x=>x.name===v);
+      if (s){ $("#aDur").value = s.duration; $("#aPrice").value = s.price; }
+      upd();
+    };
+    ["aClient","aTime","aDur","aDate"].forEach(k => $("#"+k).addEventListener("input", upd));
+    f.querySelectorAll("input[name=st]").forEach(r=>r.onchange=upd);
+    upd();
+    $("#aCancel").onclick = () => dlg.close();
+    if (id){
+      $("#aDel").onclick = () => { if (confirm("Delete this appointment? This can’t be undone.")){ remove(id); dlg.close(); toast("Appointment deleted"); } };
+      const rb = $("#aRemind"); if (rb) rb.onclick = () => copyReminder(a);
+    }
+    f.onsubmit = ev => {
+      ev.preventDefault();
+      const name = $("#aClient").value.trim();
+      if (!name){ $("#aClient").focus(); toast("Add the client’s name"); return; }
+      if (!$("#aDate").value || !$("#aTime").value){ toast("Pick a date and start time"); return; }
+      let svc = $("#aSvc").value; if (svc==="__other") svc = $("#aOther").value.trim();
+      if (!svc){ toast("Choose a service"); $("#aSvc").focus(); return; }
+      let cid = Object.entries(state.clients).find(([,c])=>(c.name||"").toLowerCase()===name.toLowerCase())?.[0];
+      if (!cid){
+        cid = uid("c");
+        const c = {kind:"client", name, phone:$("#aPhone").value.trim(), email:(a.newEmail||""), birthday:"", notes:"", created:new Date().toISOString()};
+        state.clients[cid] = c; save(cid, c);
+      }
+      const data = {kind:"appt", clientId:cid, service:svc, date:$("#aDate").value, start:$("#aTime").value,
+        duration:Math.max(5, Number($("#aDur").value)||30), price:Number($("#aPrice").value)||0,
+        status: reqId ? "booked" : (f.querySelector("input[name=st]:checked")?.value || "booked"), notes:$("#aNotes").value.trim(),
+        created: (id && state.appts[id].created) || new Date().toISOString()};
+      if (reqId) data.requestId = reqId;
+      save(id || uid("a"), data);
+      if (reqId) updateDoc(doc(fs,"requests",reqId), {status:"accepted"}).catch(()=>toast("Booked, but couldn’t mark the request accepted."));
+      dlg.close();
+      state.date = data.date;
+      if (!reqId && state.view!=="schedule" && !$("#detailDlg").open) location.hash = "owner-schedule";
+      render();
+      if ($("#detailDlg").open) openDetail(cid);
+      toast(id ? "Changes saved" : reqId ? "Request accepted" : "Appointment booked");
+    };
+    dlg.showModal();
+    if (!id && !reqId) setTimeout(()=>$("#aClient").focus(), 30);
+  }
+
+  async function copyReminder(a){
+    const c = state.clients[a.clientId] || {};
+    const first = (c.name||"").split(" ")[0] || "there";
+    const msg = `Hi ${first}, this is a reminder of your ${a.service} appointment at ${state.settings.salonName} on ${longDate(a.date)} at ${fmtTime(a.start)}. Reply to confirm or reschedule. See you then!`;
+    try { await navigator.clipboard.writeText(msg); toast("Reminder copied"); }
+    catch { toast("Copy didn’t work in this browser"); }
+  }
+
+  /* ---------- client dialogs ---------- */
+  function openClient(id){
+    const c = id ? state.clients[id] : {name:"",phone:"",email:"",birthday:"",notes:""};
+    const f = $("#clientForm");
+    f.innerHTML = `
+      <h2>${id ? "Edit client" : "New client"}</h2>
+      <div class="field"><label for="cName">Name</label><input id="cName" value="${esc(c.name)}" required></div>
+      <div class="grid2">
+        <div class="field"><label for="cPhone">Phone</label><input id="cPhone" type="tel" value="${esc(c.phone)}"></div>
+        <div class="field"><label for="cBday">Birthday</label><input id="cBday" type="date" value="${esc(c.birthday)}"></div>
+      </div>
+      <div class="field"><label for="cEmail">Email</label><input id="cEmail" type="email" value="${esc(c.email)}"></div>
+      <div class="field"><label for="cNotes">Notes</label><textarea id="cNotes" placeholder="Color formula, allergies, preferences…">${esc(c.notes)}</textarea></div>
+      <div class="actions">
+        ${id ? `<button type="button" class="btn danger" id="cDel">Delete client</button>` : ""}
+        <div class="r"><button type="button" class="btn ghost" id="cCancel">Close</button><button type="submit" class="btn">${id ? "Save changes" : "Add client"}</button></div>
+      </div>`;
+    const dlg = $("#clientDlg");
+    $("#cCancel").onclick = () => dlg.close();
+    if (id) $("#cDel").onclick = () => {
+      const hist = clientHistory(id);
+      if (!confirm(`Delete ${c.name}${hist.length?` and their ${hist.length} appointment${hist.length===1?"":"s"}`:""}? This can’t be undone.`)) return;
+      for (const [aid] of hist) remove(aid);
+      remove(id); dlg.close(); $("#detailDlg").close(); toast("Client deleted");
+    };
+    f.onsubmit = ev => {
+      ev.preventDefault();
+      const name = $("#cName").value.trim();
+      if (!name){ $("#cName").focus(); toast("Add the client’s name"); return; }
+      const cid = id || uid("c");
+      const data = {kind:"client", name, phone:$("#cPhone").value.trim(), email:$("#cEmail").value.trim(),
+        birthday:$("#cBday").value, notes:$("#cNotes").value.trim(), created:(id && c.created) || new Date().toISOString()};
+      state.clients[cid] = data; save(cid, data);
+      dlg.close();
+      toast(id ? "Changes saved" : "Client added");
+      openDetail(cid);
+    };
+    dlg.showModal();
+    setTimeout(()=>$("#cName").focus(), 30);
+  }
+
+  function openDetail(id){
+    const c = state.clients[id]; if (!c) return;
+    const hist = clientHistory(id), today = todayISO();
+    const done = hist.filter(([,a])=>a.status==="done");
+    const spent = done.reduce((s,[,a])=>s+(Number(a.price)||0),0);
+    const noshows = hist.filter(([,a])=>a.status==="noshow").length;
+    const upcoming = hist.filter(([,a])=>a.date>=today && a.status==="booked").reverse();
+    const past = hist.filter(([,a])=>!(a.date>=today && a.status==="booked"));
+    const tel = telHref(c.phone);
+    const rowFor = ([aid,a]) => `<button type="button" class="row" data-ap="${esc(aid)}">
+        <span class="main"><b>${esc(a.service)}</b><span class="meta">${esc(shortDate(a.date))} · ${esc(fmtTime(a.start))}</span></span>
+        <span class="end">${esc(money(a.price))}<br>${esc((STATUSES.find(s=>s[0]===a.status)||["",""])[1])}</span></button>`;
+    $("#detail").innerHTML = `
+      <div style="display:flex;gap:14px;align-items:center;margin-bottom:14px">
+        <span class="avatar" style="width:56px;height:56px;font-size:1.3rem" aria-hidden="true">${esc(initials(c.name))}</span>
+        <div><h2 style="margin:0">${esc(c.name)}</h2>
+        <div class="muted">${done.length} visit${done.length===1?"":"s"} · ${esc(money(spent))} spent${noshows?` · ${noshows} no-show${noshows===1?"":"s"}`:""}</div></div>
+      </div>
+      <dl class="kv">
+        ${c.phone?`<dt>Phone</dt><dd>${esc(c.phone)}</dd>`:""}
+        ${c.email?`<dt>Email</dt><dd>${esc(c.email)}</dd>`:""}
+        ${c.birthday?`<dt>Birthday</dt><dd>${esc(parse(c.birthday).toLocaleDateString(undefined,{month:"long",day:"numeric"}))}</dd>`:""}
+        ${c.notes?`<dt>Notes</dt><dd style="white-space:pre-wrap">${esc(c.notes)}</dd>`:""}
+      </dl>
+      <div class="linkrow">
+        <button type="button" class="btn small" id="dBook">Book appointment</button>
+        ${tel?`<a class="btn ghost small" href="tel:${esc(tel)}">Call</a><a class="btn ghost small" href="sms:${esc(tel)}">Text</a>`:""}
+        <button type="button" class="btn ghost small" id="dEdit">Edit</button>
+      </div>
+      ${upcoming.length?`<h3 class="section">Upcoming</h3><div class="list">${upcoming.map(rowFor).join("")}</div>`:""}
+      <h3 class="section">History</h3>
+      ${past.length?`<div class="list">${past.map(rowFor).join("")}</div>`:`<p class="muted">No past visits yet.</p>`}
+      <div class="actions"><div class="r"><button type="button" class="btn ghost" id="dClose">Close</button></div></div>`;
+    const dlg = $("#detailDlg");
+    $("#dClose").onclick = () => dlg.close();
+    $("#dEdit").onclick = () => openClient(id);
+    $("#dBook").onclick = () => openAppt(null, {clientId:id, date: todayISO() > state.date ? todayISO() : state.date});
+    $("#detail").querySelectorAll("[data-ap]").forEach(b => b.onclick = () => openAppt(b.dataset.ap));
+    if (!dlg.open) dlg.showModal();
+  }
+
+  /* ---------- misc ---------- */
+  let tt;
+  function toast(t){ const el=$("#toast"); el.textContent=t; el.classList.add("show"); clearTimeout(tt); tt=setTimeout(()=>el.classList.remove("show"),2200); }
+  $("#fab").onclick = () => state.view==="clients" ? openClient(null) : openAppt(null, {date:state.date});
+  document.querySelectorAll("dialog").forEach(d => d.addEventListener("click", e => { if (e.target===d) d.close(); }));
+  setInterval(()=>{ if (state.view==="schedule" && state.loaded && !document.querySelector("dialog[open]")) renderSchedule(); }, 60000);
+
+  initStore();
+  return { render, route };
+
 })();
+
+/* ---------------- Booking page ---------------- */
+const Booking = (() => {
+
+  const $ = s => document.querySelector(s);
+  const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const pad = n => String(n).padStart(2,"0");
+  const iso = d => d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
+  const parse = s => { const [y,m,d] = s.split("-").map(Number); return new Date(y,m-1,d); };
+  const addDays = (s,n) => { const d = parse(s); d.setDate(d.getDate()+n); return iso(d); };
+  const todayISO = () => iso(new Date());
+  const toMin = t => { const [h,m] = (t||"0:0").split(":").map(Number); return h*60+(m||0); };
+  const fromMin = m => pad(Math.floor(m/60))+":"+pad(m%60);
+  const fmtTime = t => { const m = toMin(t); let h = Math.floor(m/60), mm = m%60; const ap = h>=12?"PM":"AM"; h = h%12||12; return h+":"+pad(mm)+" "+ap; };
+  const money = n => { const v = Number(n)||0; return "$"+(Math.round(v)===v ? v.toFixed(0) : v.toFixed(2)); };
+  const longDate = s => parse(s).toLocaleDateString(undefined,{weekday:"long",month:"long",day:"numeric"});
+  const shortDate = s => parse(s).toLocaleDateString(undefined,{weekday:"short",month:"short",day:"numeric"});
+  let tt; const toast = t => { const el=$("#toast"); el.textContent=t; el.classList.add("show"); clearTimeout(tt); tt=setTimeout(()=>el.classList.remove("show"),2400); };
+  let anonPending = false;
+  function startAnon(){
+    if (!auth || anonPending || auth.currentUser) return;
+    anonPending = true;
+    signInAnonymously(auth)
+      .catch(e => { state.authError = e.code === "auth/operation-not-allowed" ? "Online requests aren’t switched on yet." : "Couldn’t connect. Check your connection and reload."; render(); })
+      .finally(() => { anonPending = false; });
+  }
+
+  const state = { salon:undefined, uid:null, authError:"", serviceId:"", date:"", start:"", busy:null, sent:null, mine:[], sending:false, error:"" };
+  const form = { name:"", phone:"", email:"", notes:"" };
+
+  let busyUnsub = null, mineUnsub = null;
+
+  function init(){
+    if (!configured){ $("#bookMain").innerHTML = `<p class="empty">This booking page isn’t connected yet.</p>`; return; }
+    onSnapshot(doc(fs,"public","salon"), snap => {
+      state.salon = snap.exists() ? snap.data() : null;
+      if (state.salon && !isOwnerMode()) document.title = "Book at " + (state.salon.salonName || "the salon");
+      render();
+    }, () => { state.salon = null; render(); });
+    onAuthStateChanged(auth, user => {
+      if (mineUnsub){ mineUnsub(); mineUnsub = null; }
+      state.uid = user ? user.uid : null;
+      if (!user){
+        if (!isOwnerMode()) startAnon();
+        render();
+        return;
+      }
+      mineUnsub = onSnapshot(query(collection(fs,"requests"), where("requesterUid","==",user.uid)), snap => {
+        state.mine = snap.docs.map(d => ({id:d.id, ...d.data()}));
+        render();
+      }, () => {});
+      render();
+    });
+  }
+
+  function watchBusy(date){
+    if (busyUnsub){ busyUnsub(); busyUnsub = null; }
+    state.busy = null;
+    if (!date) return;
+    busyUnsub = onSnapshot(doc(fs,"busy",date), snap => {
+      state.busy = snap.exists() ? (snap.data().blocks || []) : [];
+      if (state.start && !slotsFor(date).includes(state.start)) state.start = "";
+      render();
+    }, () => { state.busy = []; render(); });
+  }
+
+  const service = () => (state.salon?.services || []).find(s => s.id === state.serviceId);
+  function openDays(){
+    const s = state.salon, out = [], today = todayISO();
+    for (let i=0; i < (Number(s.windowDays)||30); i++){
+      const d = addDays(today, i), h = s.hours?.[parse(d).getDay()];
+      if (h && h.open) out.push(d);
+    }
+    return out;
+  }
+  function slotsFor(date){
+    const s = state.salon, svc = service(); if (!svc || !date || state.busy === null) return [];
+    const h = s.hours?.[parse(date).getDay()]; if (!h || !h.open) return [];
+    const step = Number(s.interval)||30, dur = Number(svc.duration)||30;
+    const first = toMin(h.start), last = toMin(h.end) - dur;
+    const earliest = Date.now() + (Number(s.leadHours)||0) * 36e5, dayMs = parse(date).getTime();
+    const out = [];
+    for (let t = first; t <= last; t += step){
+      if (dayMs + t*6e4 < earliest) continue;
+      if (!state.busy.some(b => t < b.e && b.s < t + dur)) out.push(fromMin(t));
+    }
+    return out;
+  }
+
+  const STATUS = { pending:["Waiting for confirmation",""], accepted:["Confirmed","accepted"], declined:["Not available. Please pick another time.","declined"], withdrawn:["Withdrawn","withdrawn"] };
+
+  function render(){
+    const m = $("#bookMain"), s = state.salon;
+    if (s === undefined){ m.innerHTML = `<p class="empty">Loading…</p>`; return; }
+    if (!s || !s.bookingOpen){
+      m.innerHTML = `<section class="hero"><h1>${esc(s?.salonName || "Online booking")}</h1><p>Online appointment requests are closed right now. Please call or message the salon to book.</p></section>`;
+      return;
+    }
+    const svc = service();
+    const days = svc ? openDays() : [];
+    const slots = slotsFor(state.date);
+    const mine = state.mine.filter(r => r.date >= todayISO() && r.status !== "withdrawn").sort((a,b)=>(a.date+a.start).localeCompare(b.date+b.start));
+
+    if (state.sent){
+      const r = state.sent;
+      m.innerHTML = `<section class="hero"><h1>${esc(s.salonName)}</h1></section>
+        <div class="card done-card" style="margin-top:20px">
+          <h2>Request sent</h2>
+          <p>${esc(r.service)} on ${esc(longDate(r.date))} at ${esc(fmtTime(r.start))}.</p>
+          <p class="muted">This isn’t confirmed yet. ${esc(s.salonName)} will review it, and you can check its status on this page from this device.</p>
+          <button type="button" class="btn ghost" id="again">Request another time</button>
+        </div>${mineHtml(mine)}`;
+      $("#again").onclick = () => { state.sent = null; state.start = ""; render(); };
+      bindMine();
+      return;
+    }
+
+    m.innerHTML = `
+      <section class="hero">
+        <h1>${esc(s.salonName)}</h1>
+        <p>Request an appointment. You’ll get a confirmation once it’s accepted.</p>
+        ${s.note ? `<p style="white-space:pre-wrap">${esc(s.note)}</p>` : ""}
+      </section>
+      ${state.authError ? `<div class="notice" style="margin-top:20px">${esc(state.authError)}</div>` : ""}
+
+      <section class="step"><h2><span class="num">1</span> Choose a service</h2>
+        <div class="svcs">${(s.services||[]).map(x => `<button type="button" class="svc" data-svc="${esc(x.id)}" aria-pressed="${x.id===state.serviceId}">
+          <b>${esc(x.name)}</b><span>${esc(x.duration)} min${x.price?" · from "+esc(money(x.price)):""}</span></button>`).join("")}</div>
+      </section>
+
+      ${svc ? `<section class="step"><h2><span class="num">2</span> Pick a day</h2>
+        ${days.length ? `<div class="dates">${days.map(d => { const dt = parse(d); return `<button type="button" data-date="${d}" aria-pressed="${d===state.date}" aria-label="${esc(longDate(d))}">
+          <span class="wd">${esc(dt.toLocaleDateString(undefined,{weekday:"short"}))}</span><span class="dn">${dt.getDate()}</span><span class="mo">${esc(dt.toLocaleDateString(undefined,{month:"short"}))}</span></button>`; }).join("")}</div>`
+        : `<p class="muted">No open days in the booking window.</p>`}
+      </section>` : ""}
+
+      ${svc && state.date ? `<section class="step"><h2><span class="num">3</span> Pick a time</h2>
+        ${state.busy === null ? `<p class="muted">Checking times…</p>` : slots.length ? `<div class="slots">${slots.map(t => `<button type="button" data-time="${t}" aria-pressed="${t===state.start}">${esc(fmtTime(t))}</button>`).join("")}</div>`
+        : `<p class="muted">No times left on ${esc(longDate(state.date))}. Try another day.</p>`}
+      </section>` : ""}
+
+      ${svc && state.date && state.start ? `<section class="step"><h2><span class="num">4</span> Your details</h2>
+        <form class="card" id="reqForm" novalidate>
+          <p style="margin-top:0"><b>${esc(svc.name)}</b>, ${esc(longDate(state.date))} at ${esc(fmtTime(state.start))}</p>
+          <div class="field"><label for="fName">Name</label><input id="fName" autocomplete="name" maxlength="80" value="${esc(form.name)}"></div>
+          <div class="grid2">
+            <div class="field"><label for="fPhone">Phone</label><input id="fPhone" type="tel" autocomplete="tel" maxlength="30" value="${esc(form.phone)}"></div>
+            <div class="field"><label for="fEmail">Email (optional)</label><input id="fEmail" type="email" autocomplete="email" maxlength="120" value="${esc(form.email)}"></div>
+          </div>
+          <div class="field"><label for="fNotes">Anything we should know? (optional)</label><textarea id="fNotes" maxlength="500">${esc(form.notes)}</textarea></div>
+          ${state.error ? `<div class="notice">${esc(state.error)}</div>` : ""}
+          <button type="submit" class="btn" ${state.sending || !state.uid ? "disabled" : ""}>${state.sending ? "Sending…" : "Send request"}</button>
+        </form>
+      </section>` : ""}
+      ${mineHtml(mine)}`;
+
+    m.querySelectorAll("[data-svc]").forEach(b => b.onclick = () => { state.serviceId = b.dataset.svc; state.start = ""; render(); });
+    m.querySelectorAll("[data-date]").forEach(b => b.onclick = () => { state.date = b.dataset.date; state.start = ""; watchBusy(state.date); render(); });
+    m.querySelectorAll("[data-time]").forEach(b => b.onclick = () => { state.start = b.dataset.time; render(); $("#reqForm")?.scrollIntoView({behavior:"smooth", block:"start"}); });
+    const f = $("#reqForm");
+    if (f){
+      ["Name","Phone","Email","Notes"].forEach(k => $("#f"+k).addEventListener("input", e => { form[k.toLowerCase()] = e.target.value; }));
+      f.onsubmit = submit;
+    }
+    bindMine();
+  }
+
+  function mineHtml(mine){
+    if (!mine.length) return "";
+    return `<section class="step"><h2>Your requests</h2><div class="list">${mine.map(r => {
+      const [label, cls] = STATUS[r.status] || STATUS.pending;
+      return `<div class="row" style="cursor:default"><span class="main"><b>${esc(r.service)}</b><span class="meta">${esc(shortDate(r.date))} at ${esc(fmtTime(r.start))}</span></span>
+        <span class="end"><span class="chip ${cls}">${esc(label)}</span>${r.status==="pending"?`<br><button type="button" class="btn ghost small" style="margin-top:6px" data-withdraw="${esc(r.id)}">Withdraw</button>`:""}</span></div>`;
+    }).join("")}</div></section>`;
+  }
+  function bindMine(){
+    document.querySelectorAll("[data-withdraw]").forEach(b => b.onclick = () => {
+      if (!confirm("Withdraw this request?")) return;
+      updateDoc(doc(fs,"requests",b.dataset.withdraw), {status:"withdrawn"}).then(()=>toast("Request withdrawn")).catch(()=>toast("Couldn’t withdraw. Try again."));
+    });
+  }
+
+  async function submit(ev){
+    ev.preventDefault();
+    const svc = service();
+    const name = form.name.trim(), phone = form.phone.trim(), email = form.email.trim();
+    if (!name){ state.error = "Add your name."; render(); $("#fName").focus(); return; }
+    if (!phone){ state.error = "Add a phone number so the salon can reach you."; render(); $("#fPhone").focus(); return; }
+    if (!slotsFor(state.date).includes(state.start)){ state.error = "That time was just taken. Pick another one."; state.start = ""; render(); return; }
+    state.error = ""; state.sending = true; render();
+    const data = { requesterUid: state.uid, name: name.slice(0,80), phone: phone.slice(0,30), email: email.slice(0,120),
+      serviceId: String(svc.id).slice(0,40), service: String(svc.name).slice(0,80), duration: Math.round(Number(svc.duration)||30),
+      price: Number(svc.price)||0, date: state.date, start: state.start, notes: form.notes.trim().slice(0,500),
+      status: "pending", created: serverTimestamp() };
+    try {
+      await addDoc(collection(fs,"requests"), data);
+      state.sent = data; form.notes = "";
+    } catch(e){
+      state.error = e.code === "permission-denied" ? "The salon isn’t accepting this request. Check your details and try again." : "Couldn’t send. Check your connection and try again.";
+    }
+    state.sending = false; render();
+    window.scrollTo({top:0, behavior:"smooth"});
+  }
+
+  init();
+  return { render, startAnon };
+
+})();
+
+/* ---------------- switch between the two ---------------- */
+function applyMode(){
+  const owner = isOwnerMode();
+  document.getElementById("ownerApp").hidden = !owner;
+  document.getElementById("bookApp").hidden = owner;
+  if (owner){ Owner.route(); Owner.render(); }
+  else {
+    // Wait until Firebase has restored any saved sign-in before creating a guest session.
+    if (auth) auth.authStateReady().then(() => { if (!isOwnerMode()) Booking.startAnon(); });
+    Booking.render();
+  }
+  window.scrollTo(0, 0);
+}
+window.addEventListener("hashchange", applyMode);
+applyMode();
 </script>
 </body>
 </html>
